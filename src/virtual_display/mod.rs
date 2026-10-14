@@ -445,7 +445,11 @@ mod macos {
         pub fn complete_pending_swap(&mut self, block: bool) -> Option<Result<()>> {
             let pending = self.pending_swap.take()?;
             let received = if block {
-                pending.rx.recv().map_err(|_| std::sync::mpsc::TryRecvError::Disconnected)
+                // Bounded: a hung helper must not hold a new connection forever.
+                pending
+                    .rx
+                    .recv_timeout(Duration::from_secs(30))
+                    .map_err(|_| std::sync::mpsc::TryRecvError::Disconnected)
             } else {
                 pending.rx.try_recv()
             };

@@ -673,7 +673,14 @@ impl RdpServerDisplay for CaptureDisplay {
                     .collect();
             }
         }
-        self.build_updates(width, height).await
+        // While the replacement display is still being built the session runs
+        // on the old display scaled to the client's size: letterbox it (and
+        // map input the same way) instead of stretching it out of proportion.
+        let interim = self
+            .virtual_display
+            .as_ref()
+            .is_some_and(|vd| vd.lock_or_recover().swap_pending());
+        self.build_updates(width, height, interim).await
     }
 }
 
@@ -771,7 +778,12 @@ impl CaptureDisplay {
         }
         // Tell the display how to reach this session when its replacement is
         // ready. Only with H.264: the legacy path has no reactivation lever.
-        if let Some(gfx) = self.gfx.clone() {
+        // --detach-primary keeps its own record of the display id with no slot
+        // here to re-point, so it stays on replace-first.
+        let can_defer = self.session_tracker.is_none()
+            || self.captured_primary.is_some()
+            || self.shielded_primary.is_some();
+        if let (true, Some(gfx)) = (can_defer, self.gfx.clone()) {
             let (w, h) = (width, height);
             vd.set_swap_notifier(std::sync::Arc::new(move || gfx.request_display_swap(w, h)));
         }
@@ -985,6 +997,7 @@ impl CaptureDisplay {
         &mut self,
         width: u16,
         height: u16,
+        interim: bool,
     ) -> Result<Box<dyn RdpServerDisplayUpdates>> {
         #[cfg(target_os = "macos")]
         let inner: Box<dyn RdpServerDisplayUpdates + Send> = Box::new(
@@ -1001,8 +1014,8 @@ impl CaptureDisplay {
                 self.click_signal.clone(),
                 self.flush_frames,
                 self.display_suppressed.clone(),
-                self.auto_size,
-                self.stretch,
+                self.auto_size || interim,
+                self.stretch && !interim,
                 self.desktop_size.clone(),
                 self.pending_resize.clone(),
                 self.suppress_next_adopt.clone(),

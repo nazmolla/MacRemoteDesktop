@@ -41,6 +41,21 @@ render() { # template dest
         "$1" > "$2"; chown root:wheel "$2"; chmod 644 "$2"; echo "==> wrote $2"
 }
 
+# 1b. The single-user LaunchAgent would also bind the public port. Move it aside
+#     (never delete it) so uninstall-multiuser.sh can put it back, and stop it.
+#     SINGLE_USER_PLIST_DIRS lists the home LaunchAgents directories to check.
+for home in /Users/*; do
+    [ -d "$home/Library/LaunchAgents" ] || continue
+    plist="$home/Library/LaunchAgents/$LABEL.plist"
+    if [ -f "$plist" ]; then
+        owner="$(stat -f %Su "$home")"
+        ouid="$(id -u "$owner" 2>/dev/null || true)"
+        [ -n "$ouid" ] && launchctl bootout "gui/$ouid/$LABEL" 2>/dev/null || true
+        mv "$plist" "$plist.disabled-by-multiuser"
+        echo "==> moved aside $plist (restored by uninstall-multiuser.sh)"
+    fi
+done
+
 # 2. Broker LaunchDaemon (root, public port).
 BROKER_PLIST="/Library/LaunchDaemons/$LABEL.broker.plist"
 render "$PKG_DIR/broker.plist.template" "$BROKER_PLIST"

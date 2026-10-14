@@ -38,7 +38,7 @@
     <true/>
 
     <key>StandardErrorPath</key>
-    <string>/tmp/__PRODUCT_ID__-agent.err.log</string>
+    <string>/dev/null</string>
 
     <key>EnvironmentVariables</key>
     <dict>
