@@ -115,6 +115,7 @@ pub const ALL: &[Tunable] = &[
     t("MACRDP_ADAPTIVE_EWMA_ALPHA", Float, "0.3", "h264", "Adaptive controller: smoothing factor for RTT and queue samples."),
     t("MACRDP_ADAPTIVE_SEED_RTT_MS", Int, "50", "h264", "Start a link at or above this RTT at a third of the bitrate ceiling (0 disables)."),
     t("MACRDP_LAN_RTT_MS", Int, "5", "h264", "Accept-time kernel RTT (ms) at or below which a link counts as LAN for the auto bitrate ceiling."),
+    t("MACRDP_REFINE_IDLE_MS", Int, "200", "h264", "How long a region must stay still before lossless refinement re-sends it crisp (ms). 0 means the default, not instant."),
     t("MACRDP_LAN_BITRATE", Int, "50", "h264", "On a LAN-class link (see MACRDP_LAN_RTT_MS), raise the H.264 ceiling to this many Mbit/s when --bitrate is left at its default. 0 disables; an explicit --bitrate always wins."),
     t("MACRDP_UDP_ADAPTIVE_BITRATE", Bool, "0", "h264", "Enable the adaptive bitrate controller (same as --adaptive-bitrate)."),
     t("MACRDP_UDP_ADAPTIVE_INTERVAL_MS", Int, "300", "h264", "Adaptive controller: evaluation interval."),
