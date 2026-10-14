@@ -210,15 +210,37 @@ mod macos {
         pixels_h: u32,
         scale: u32,
     ) -> Result<(HostProcess, HostMode)> {
-        private_api::wait_for_change_slot();
-        let mut proc = HostProcess::spawn(crate::brand::NAME)?;
-        match proc.command(&format!("create {serial} {pixels_w} {pixels_h} {scale}"))? {
+        let (proc, reply) = start_host_keep(serial, pixels_w, pixels_h, scale)?;
+        match reply {
             HostReply::Ok(m) => Ok((proc, m)),
             HostReply::NeedsReplace => Err(anyhow!(
                 "fresh display host could not reach {pixels_w}×{pixels_h} at {scale}×"
             )),
             HostReply::Err(e) => Err(anyhow!("display host: {e}")),
         }
+    }
+
+    /// Like [`start_host`] but hands back the helper together with its reply,
+    /// so a caller can keep a host whose display exists but missed the wanted
+    /// mode (and re-mode it in place instead of paying for another spawn).
+    fn start_host_keep(
+        serial: u32,
+        pixels_w: u32,
+        pixels_h: u32,
+        scale: u32,
+    ) -> Result<(HostProcess, HostReply)> {
+        private_api::wait_for_change_slot();
+        let started = std::time::Instant::now();
+        let mut proc = HostProcess::spawn(crate::brand::NAME)?;
+        let reply = proc.command(&format!("create {serial} {pixels_w} {pixels_h} {scale}"))?;
+        tracing::info!(
+            took_ms = started.elapsed().as_millis() as u64,
+            pixels_w,
+            pixels_h,
+            scale,
+            "display host create finished"
+        );
+        Ok((proc, reply))
     }
 
     /// Who owns the CGVirtualDisplay: this process, or a `macrdpdisplay`
@@ -330,8 +352,32 @@ mod macos {
             let old_id = self.display_id;
             // The old helper removes its display (under the machine-wide lock)
             // before the new one is created.
+            let teardown = std::time::Instant::now();
             drop(proc.take());
-            let (new_proc, mode) = start_host(serial, pixels_w, pixels_h, scale)?;
+            tracing::info!(
+                took_ms = teardown.elapsed().as_millis() as u64,
+                "previous display host removed"
+            );
+            let (new_proc, reply) = start_host_keep(serial, pixels_w, pixels_h, scale)?;
+            let mode = match reply {
+                HostReply::Ok(m) => m,
+                other => {
+                    // The display exists but did not reach the wanted mode (a
+                    // Retina mode WindowServer has not published yet). Keep
+                    // the helper so the caller's 1x fallback re-modes it in
+                    // place; discarding it cost a second spawn + teardown.
+                    let why = match other {
+                        HostReply::Err(e) => format!("display host: {e}"),
+                        _ => format!(
+                            "fresh display host could not reach {pixels_w}×{pixels_h} at {scale}×"
+                        ),
+                    };
+                    if !new_proc.is_broken() {
+                        *proc = Some(new_proc);
+                    }
+                    return Err(anyhow!(why));
+                }
+            };
             *proc = Some(new_proc);
             self.display_id = mode.display_id;
             self.id_cell.set(mode.display_id);
@@ -483,6 +529,12 @@ mod macos {
             };
             match attempt {
                 Ok(m) => {
+                    if m.display_id != self.display_id {
+                        // A kept host (see replace_host) reports its id only
+                        // once a mode command succeeds.
+                        self.display_id = m.display_id;
+                        self.id_cell.set(m.display_id);
+                    }
                     self.refresh_bounds();
                     Ok(m)
                 }
