@@ -513,6 +513,11 @@ mod macos {
             let Backend::Host { proc, .. } = &mut self._handle else {
                 return Err(anyhow!("not a hosted display"));
             };
+            // A healthy, unpinned host that answers "not published" has no
+            // better mode to offer a fresh host either (measured: the same
+            // size missed again on a replacement), so skip the replace and
+            // let the caller's 1x fallback re-mode this host in place.
+            let mut replace_allowed = may_replace;
             let attempt = match proc.as_mut().filter(|p| !p.is_broken()) {
                 Some(p) => {
                     private_api::wait_for_change_slot();
@@ -521,7 +526,12 @@ mod macos {
                         Ok(HostReply::NeedsReplace) => {
                             Err(anyhow!("display host is pinned to its current mode"))
                         }
-                        Ok(HostReply::Err(e)) => Err(anyhow!("display host: {e}")),
+                        Ok(HostReply::Err(e)) => {
+                            if e.contains("not published") {
+                                replace_allowed = false;
+                            }
+                            Err(anyhow!("display host: {e}"))
+                        }
                         Err(e) => Err(e),
                     }
                 }
@@ -538,7 +548,7 @@ mod macos {
                     self.refresh_bounds();
                     Ok(m)
                 }
-                Err(e) if may_replace => {
+                Err(e) if replace_allowed => {
                     tracing::info!(
                         reason = %e,
                         pw,
