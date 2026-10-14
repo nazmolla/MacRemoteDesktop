@@ -484,6 +484,25 @@ mod macos {
             let (mode, fell_back) = match self.host_mode(want, may_replace) {
                 Ok(m) => (m, false),
                 Err(e) if retina => {
+                    // The mode list is published asynchronously, and a host
+                    // that missed the mode is kept (see replace_host), so ask
+                    // it once more in place before giving up on Retina. Not
+                    // allowed to replace: that would repeat the slow create.
+                    let retry_started = std::time::Instant::now();
+                    if let Ok(m) = self.host_mode(want, false) {
+                        tracing::info!(
+                            first_error = %e,
+                            took_ms = retry_started.elapsed().as_millis() as u64,
+                            "Retina mode became available on a second ask"
+                        );
+                        return Ok(super::AppliedMode {
+                            points_w: m.points_w,
+                            points_h: m.points_h,
+                            pixels_w: m.pixels_w,
+                            pixels_h: m.pixels_h,
+                            fell_back_to_one_x: false,
+                        });
+                    }
                     tracing::warn!(
                         error = %e,
                         points_w = plan.points_w,
