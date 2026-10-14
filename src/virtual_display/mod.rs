@@ -264,6 +264,19 @@ mod macos {
         size_pts: (f64, f64),
         /// Displays for a multi-monitor client's other monitors, one helper each.
         extras: Vec<(HostProcess, u32)>,
+        /// A replacement host being built in the background while the session
+        /// is served from the current display (see `begin_deferred_swap`).
+        pending_swap: Option<PendingSwap>,
+        /// Called from the background thread once the replacement is ready
+        /// (or failed), so the capture loop reactivates and swaps.
+        swap_notifier: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+        /// The 1x mode to settle for if the wanted Retina mode is not published.
+        deferred_fallback: Option<(u32, u32, u32)>,
+    }
+
+    struct PendingSwap {
+        rx: std::sync::mpsc::Receiver<Result<(HostProcess, HostMode)>>,
+        serial: u32,
     }
 
     impl VirtualDisplay {
@@ -318,6 +331,9 @@ mod macos {
                 origin_pts: (bounds.origin.x, bounds.origin.y),
                 size_pts: (bounds.size.width, bounds.size.height),
                 extras: Vec::new(),
+                pending_swap: None,
+                swap_notifier: None,
+                deferred_fallback: None,
             })
         }
 
@@ -337,9 +353,138 @@ mod macos {
                 origin_pts: (0.0, 0.0),
                 size_pts: (0.0, 0.0),
                 extras: Vec::new(),
+                pending_swap: None,
+                swap_notifier: None,
+                deferred_fallback: None,
             };
             vd.refresh_bounds();
             Ok(vd)
+        }
+
+        /// Install the callback the background build calls when it finishes.
+        pub fn set_swap_notifier(&mut self, notifier: std::sync::Arc<dyn Fn() + Send + Sync>) {
+            self.swap_notifier = Some(notifier);
+        }
+
+        /// A replacement host is being built; the session is on the old display.
+        pub fn swap_pending(&self) -> bool {
+            self.pending_swap.is_some()
+        }
+
+        /// Serve the session from the current display and build the replacement
+        /// in the background. Returns the mode currently in effect, or `None`
+        /// when deferral is not possible (the caller then replaces in place).
+        fn begin_deferred_swap(&mut self, want: (u32, u32, u32)) -> Option<HostMode> {
+            let notifier = self.swap_notifier.clone()?;
+            if crate::tunables::var("MACRDP_DEFERRED_SWAP").is_ok_and(|v| v.trim() == "0")
+                || self.pending_swap.is_some()
+                || !self.extras.is_empty()
+            {
+                return None;
+            }
+            let Backend::Host { proc, serial } = &self._handle else {
+                return None;
+            };
+            proc.as_ref()?;
+            let (points_w, points_h, pixels_w, pixels_h) = private_api::current_mode(self.display_id)?;
+            // A different identity from the live display, so both can exist.
+            let new_serial = *serial ^ 1;
+            let fallback = self.deferred_fallback;
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let started = std::time::Instant::now();
+                let built = (|| -> Result<(HostProcess, HostMode)> {
+                    let (mut proc, reply) = start_host_keep(new_serial, want.0, want.1, want.2)?;
+                    match reply {
+                        HostReply::Ok(m) => Ok((proc, m)),
+                        other => {
+                            let Some((fw, fh, fs)) = fallback else {
+                                return Err(anyhow!("background display host: {other:?}"));
+                            };
+                            tracing::warn!(
+                                reply = ?other,
+                                "Retina mode unavailable on the background host — settling for 1×"
+                            );
+                            private_api::wait_for_change_slot();
+                            match proc.command(&format!("mode {fw} {fh} {fs}"))? {
+                                HostReply::Ok(m) => Ok((proc, m)),
+                                other => Err(anyhow!("background 1× fallback: {other:?}")),
+                            }
+                        }
+                    }
+                })();
+                tracing::info!(
+                    took_ms = started.elapsed().as_millis() as u64,
+                    ok = built.is_ok(),
+                    "background display host finished"
+                );
+                let _ = tx.send(built);
+                notifier();
+            });
+            self.pending_swap = Some(PendingSwap { rx, serial: new_serial });
+            tracing::info!(
+                points_w,
+                points_h,
+                want_w = want.0,
+                want_h = want.1,
+                scale = want.2,
+                "pinned display host — serving the existing display while the replacement is built"
+            );
+            Some(HostMode {
+                display_id: self.display_id,
+                points_w,
+                points_h,
+                pixels_w,
+                pixels_h,
+            })
+        }
+
+        /// Adopt the background replacement. With `block`, wait for it (a new
+        /// connection must not race it). `None` = nothing pending or not
+        /// ready yet; `Some(Err)` = it failed (the old display stays).
+        pub fn complete_pending_swap(&mut self, block: bool) -> Option<Result<()>> {
+            let pending = self.pending_swap.take()?;
+            let received = if block {
+                pending.rx.recv().map_err(|_| std::sync::mpsc::TryRecvError::Disconnected)
+            } else {
+                pending.rx.try_recv()
+            };
+            let built = match received {
+                Ok(b) => b,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    self.pending_swap = Some(pending);
+                    return None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    return Some(Err(anyhow!("background display host vanished")));
+                }
+            };
+            let (new_proc, mode) = match built {
+                Ok(v) => v,
+                Err(e) => return Some(Err(e)),
+            };
+            let Backend::Host { proc, serial } = &mut self._handle else {
+                return Some(Err(anyhow!("only a hosted display can be swapped")));
+            };
+            let old = proc.replace(new_proc);
+            *serial = pending.serial;
+            let old_id = self.display_id;
+            self.display_id = mode.display_id;
+            self.id_cell.set(mode.display_id);
+            self.refresh_bounds();
+            // The old display is no longer addressed by anything; its slow
+            // removal happens off the session's path.
+            if let Some(old) = old {
+                std::thread::spawn(move || drop(old));
+            }
+            tracing::info!(
+                old_id,
+                new_id = mode.display_id,
+                pixels_w = mode.pixels_w,
+                pixels_h = mode.pixels_h,
+                "swapped to the background display host"
+            );
+            Some(Ok(()))
         }
 
         /// Swap the helper for a fresh one at the wanted mode. The display id
@@ -481,6 +626,7 @@ mod macos {
             } else {
                 one_x
             };
+            self.deferred_fallback = retina.then_some(one_x);
             let (mode, fell_back) = match self.host_mode(want, may_replace) {
                 Ok(m) => (m, false),
                 Err(e) if retina => {
@@ -518,12 +664,14 @@ mod macos {
             // size missed again on a replacement), so skip the replace and
             // let the caller's 1x fallback re-mode this host in place.
             let mut replace_allowed = may_replace;
+            let mut defer_candidate = false;
             let attempt = match proc.as_mut().filter(|p| !p.is_broken()) {
                 Some(p) => {
                     private_api::wait_for_change_slot();
                     match p.command(&format!("mode {pw} {ph} {scale}")) {
                         Ok(HostReply::Ok(m)) => Ok(m),
                         Ok(HostReply::NeedsReplace) => {
+                            defer_candidate = true;
                             Err(anyhow!("display host is pinned to its current mode"))
                         }
                         Ok(HostReply::Err(e)) => {
@@ -547,6 +695,15 @@ mod macos {
                     }
                     self.refresh_bounds();
                     Ok(m)
+                }
+                Err(_) if replace_allowed && defer_candidate && self.swap_notifier.is_some() => {
+                    match self.begin_deferred_swap(want) {
+                        Some(m) => Ok(m),
+                        None => {
+                            tracing::info!("deferred swap not possible — replacing the display host");
+                            self.replace_host(pw, ph, scale)
+                        }
+                    }
                 }
                 Err(e) if replace_allowed => {
                     tracing::info!(
@@ -1311,7 +1468,12 @@ mod macos {
         /// path right after the re-mode (same timing rule as `reanchor_as_main`
         /// — a few hundred ms late and the desktop has already flashed).
         /// Returns the number of panels that could not be re-blanked (0 = all ok).
-        pub fn reassert_blanking(&self) -> usize {
+                /// See `ShieldedPrimary::retarget_virtual_display`.
+        pub fn retarget_virtual_display(&mut self, id: u32) {
+            self.virtual_id = id;
+        }
+
+pub fn reassert_blanking(&self) -> usize {
             let mut failed = 0usize;
             for (id, _) in &self.captured {
                 // SAFETY: CGSetDisplayTransferByFormula takes a display id and plain floats; it
@@ -2017,6 +2179,12 @@ mod macos {
         ///
         /// Always returns 0 (nothing to report synchronously); failures are
         /// logged from the thread.
+        /// The session moved to a replacement virtual display (deferred swap):
+        /// keep it out of the shields and the arrangement bookkeeping.
+        pub fn retarget_virtual_display(&mut self, id: u32) {
+            self.virtual_id = id;
+        }
+
         pub fn reassert_blanking(&self) -> usize {
             let vd = self.virtual_id;
             std::thread::spawn(move || {
@@ -2147,6 +2315,13 @@ mod stub {
         pub fn backing_pixels(&self) -> (u32, u32) {
             (0, 0)
         }
+        pub fn set_swap_notifier(&mut self, _n: std::sync::Arc<dyn Fn() + Send + Sync>) {}
+        pub fn swap_pending(&self) -> bool {
+            false
+        }
+        pub fn complete_pending_swap(&mut self, _block: bool) -> Option<Result<()>> {
+            None
+        }
         pub fn set_extra_monitors(&mut self, _m: &[(i32, i32, u32, u32)]) -> Result<Vec<u32>> {
             Err(anyhow!("virtual display is macOS-only"))
         }
@@ -2195,6 +2370,7 @@ mod stub {
         pub fn reassert_blanking(&self) -> usize {
             0
         }
+        pub fn retarget_virtual_display(&mut self, _id: u32) {}
     }
 
     pub struct ShieldedPrimary;
@@ -2206,6 +2382,7 @@ mod stub {
         pub fn reassert_blanking(&self) -> usize {
             0
         }
+        pub fn retarget_virtual_display(&mut self, _id: u32) {}
     }
 }
 

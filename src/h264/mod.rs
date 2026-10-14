@@ -2165,6 +2165,19 @@ impl Gfx {
         );
     }
 
+    /// The background display host finished building: ask the capture loop
+    /// for a no-op core reactivation so it re-runs `updates()`, which swaps to
+    /// the new display and rebuilds capture there. Same lever as blank
+    /// recovery's reactivation (static channels and the EGFX surface survive).
+    pub(crate) fn request_display_swap(&self, width: u16, height: u16) {
+        let packed = (u32::from(width) << 16) | u32::from(height);
+        self.reactivate_request.store(packed, Ordering::Relaxed);
+        if let Some(ctx) = lock_ctx(&self.ctx).as_mut() {
+            ctx.need_keyframe = true;
+        }
+        info!(width, height, "replacement display ready — reactivating to swap onto it");
+    }
+
     /// Drain a pending [`perform_blank_reactivate`] request. Called by the
     /// capture loop each poll; returns `Some((width, height))` exactly once per
     /// request (the size to emit a no-op `DisplayUpdate::Resize` to), else

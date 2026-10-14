@@ -738,6 +738,43 @@ impl CaptureDisplay {
             }
             crate::multimon::set(layout);
         }
+        // A replacement display built in the background (see
+        // `VirtualDisplay::begin_deferred_swap`): a new connection waits for it
+        // so the two cannot race; a reactivation adopts it once it is ready.
+        let mut swapped = false;
+        if vd.swap_pending() {
+            match vd.complete_pending_swap(may_replace) {
+                Some(Ok(())) => swapped = true,
+                Some(Err(e)) => {
+                    tracing::warn!(error = ?e, "background display host failed — staying on the current display");
+                }
+                None => {}
+            }
+            if swapped {
+                self.applied_plan = None;
+                // Audio is bound to the old display; have it rebuild its stream
+                // against the new one (video follows via this very rebuild).
+                self.resync.request();
+                // The shields / capture bookkeeping name the old display.
+                let new_id = vd.display_id();
+                if let Some(cap) = self.captured_primary.as_ref() {
+                    if let Some(g) = cap.lock_or_recover().as_mut() {
+                        g.retarget_virtual_display(new_id);
+                    }
+                }
+                if let Some(sh) = self.shielded_primary.as_ref() {
+                    if let Some(g) = sh.lock_or_recover().as_mut() {
+                        g.retarget_virtual_display(new_id);
+                    }
+                }
+            }
+        }
+        // Tell the display how to reach this session when its replacement is
+        // ready. Only with H.264: the legacy path has no reactivation lever.
+        if let Some(gfx) = self.gfx.clone() {
+            let (w, h) = (width, height);
+            vd.set_swap_notifier(std::sync::Arc::new(move || gfx.request_display_swap(w, h)));
+        }
         let primary_plan = monitor_plans
             .filter(|_| crate::multimon::current().is_some())
             .map(|plans| plans[0].plan.clone());
@@ -749,6 +786,10 @@ impl CaptureDisplay {
             })
         }));
         let result = match plan.as_ref() {
+            // The background host was built at the wanted mode (or its 1×
+            // fallback), so there is nothing to re-mode; the steps below
+            // (re-anchor, window gather) still need to run on the new display.
+            Some(_) if swapped => Ok(()),
             Some(p) => {
                 if self.applied_plan.as_ref() == Some(p) {
                     return (width, height);
@@ -772,7 +813,9 @@ impl CaptureDisplay {
                 vd.resize(u32::from(width), u32::from(height))
             }
         };
-        if result.is_ok() {
+        // While a replacement is still being built the session runs on the old
+        // display; keep the plan unapplied so the swap re-applies it.
+        if result.is_ok() && !vd.swap_pending() {
             self.applied_plan = plan;
         }
         match result {

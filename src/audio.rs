@@ -348,6 +348,7 @@ async fn capture_loop(
     resync: crate::resync::ResyncSignal,
 ) -> anyhow::Result<()> {
     use anyhow::{anyhow, Context};
+    let display_cell = target_display_id.clone();
     let target_display_id = target_display_id.get();
     use rubato::Resampler;
     use screencapturekit::async_api::{AsyncSCShareableContent, AsyncSCStream};
@@ -377,14 +378,14 @@ async fn capture_loop(
             .context("no displays for audio capture")?,
         None => displays.first().context("no displays for audio capture")?,
     };
-    let bound_display_id = display.display_id();
+    let mut bound_display_id = display.display_id();
     tracing::debug!(
         bound_display_id,
         requested = ?target_display_id,
         "audio: SCStream content filter bound to display"
     );
 
-    let filter = SCContentFilter::create()
+    let mut filter = SCContentFilter::create()
         .with_display(display)
         .with_excluding_windows(&[])
         .build();
@@ -506,6 +507,28 @@ async fn capture_loop(
         if generation.load(Ordering::SeqCst) != my_gen {
             debug!(my_gen, "audio capture loop superseded; exiting");
             break 'reconnect;
+        }
+
+        // The virtual display can be swapped for a replacement mid-session
+        // (deferred swap in capture.rs). The old display's removal ends this
+        // stream, and rebuilding it against the dead filter would leave the
+        // session silent, so follow the shared id on every (re)start.
+        if let Some(id) = display_cell.get() {
+            if id != bound_display_id {
+                match AsyncSCShareableContent::get().await {
+                    Ok(content) => {
+                        if let Some(d) = content.displays().iter().find(|d| d.display_id() == id) {
+                            filter = SCContentFilter::create()
+                                .with_display(d)
+                                .with_excluding_windows(&[])
+                                .build();
+                            info!(from = bound_display_id, to = id, "audio: re-bound to the replacement display");
+                            bound_display_id = id;
+                        }
+                    }
+                    Err(e) => warn!(error = ?e, "audio: could not re-enumerate displays to re-bind"),
+                }
+            }
         }
 
         // (Re)build the audio SCStream. On a start_capture error, back off and
