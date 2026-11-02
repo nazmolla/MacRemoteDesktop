@@ -44,11 +44,10 @@ LaunchAgent and edits the same `config.env` — no re-permissioning.
 ### App icon & DMG styling
 
 Drop a square (1024×1024) **`packaging/icon.png`** and the build bakes it into
-both bundles' `AppIcon.icns` + `CFBundleIconFile`. Per-app overrides:
-`packaging/macrdp.png` (server) and `packaging/macrdpController.png` (controller);
-each falls back to `icon.png`. No icon file → bundles use the default (generic) icon.
+the bundle's `AppIcon.icns` + `CFBundleIconFile`. Per-app overrides:
+`packaging/macrdp.png` (or `packaging/icon.png`). No icon file → bundle uses the default (generic) icon.
 
-`make-dmg.sh` lays out the DMG window (positioned app + controller + `/Applications`
+`make-dmg.sh` lays out the DMG window (positioned app + `/Applications`
 drop-link) via Finder automation — **best-effort**: if the build process lacks
 Finder automation permission it falls back to an unstyled but functional DMG.
 Optional **`packaging/dmg-background.png`** sets a window background.
@@ -115,18 +114,16 @@ reader registered with `system_profiler SPSmartCardsDataType`.
 ## Notes & limits
 
 - **Bundle-ID prefix is configurable** via `BUNDLE_PREFIX` (default `com.clintcan`):
-  the app becomes `$BUNDLE_PREFIX.macrdp`, the LaunchAgent label the same, and the
-  controller `$BUNDLE_PREFIX.macrdp.controller`. **Set the *same* `BUNDLE_PREFIX`
-  for `make-app.sh`, `install-launchagent.sh`, and `gui/make-tray-app.sh`** — the
-  controller derives the agent label from its own bundle id, so a mismatch makes
-  it drive the wrong (or no) agent. Pick this before your first public build (it's
+  the app becomes `$BUNDLE_PREFIX.macrdp`, and the LaunchAgent label the same.
+  Because the controller is embedded inside `Viga.app` as `viga-controller`, it shares
+  the app's bundle ID and automatically drives the matching agent.
+  Pick this before your first public build (it's
   what publishes under your company's reverse-DNS). The launchctl examples below
   use the default label; substitute yours if you changed the prefix.
 
   ```bash
   BUNDLE_PREFIX="com.acme" packaging/make-app.sh
   BUNDLE_PREFIX="com.acme" packaging/install-launchagent.sh
-  BUNDLE_PREFIX="com.acme" gui/make-tray-app.sh
   ```
 - **Ad-hoc signing is local-only.** `make-app.sh` ad-hoc signs by default
   (`CODESIGN_IDENTITY=-`), which is fine for your own machine but Gatekeeper
@@ -149,12 +146,12 @@ reader registered with `system_profiler SPSmartCardsDataType`.
   `CGVirtualDisplay` API and system-wide `CGEventPost`/ScreenCaptureKit, which
   the MAS sandbox forbids. Ship a notarized direct download (DMG/zip).
 
-- **Distribution DMG.** Once the app(s) are signed + notarized, wrap them into a
+- **Distribution DMG.** Once the app is signed + notarized, wrap it into a
   download-ready DMG (with an `/Applications` drop-link), then sign + notarize
   the DMG itself so it passes Gatekeeper offline:
 
   ```bash
-  # build + notarize both apps first (NOTARIZE=1 as above), then:
+  # build + notarize the app first (NOTARIZE=1 as above), then:
   CODESIGN_IDENTITY="Developer ID Application: Your Name (TEAMID)" \
     NOTARIZE=1 NOTARY_PROFILE=macrdp-notary packaging/make-dmg.sh
   # -> target/macrdp-<version>.dmg  (pass explicit App.app paths to override)

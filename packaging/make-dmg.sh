@@ -2,14 +2,13 @@
 # Build a signed (+ optionally notarized) distribution DMG containing the given
 # .app bundle(s) plus an /Applications drop-link for drag-to-install.
 #
-# The apps SHOULD already be signed + notarized + stapled (run make-app.sh /
-# make-tray-app.sh with NOTARIZE=1 first). This wraps them, signs the DMG, and
-# notarizes + staples the DMG itself so the download passes Gatekeeper offline.
+# The app SHOULD already be signed + notarized + stapled (run make-app.sh with
+# NOTARIZE=1 first). This wraps it, signs the DMG, and notarizes + staples the
+# DMG itself so the download passes Gatekeeper offline.
 #
 # Usage:
 #   packaging/make-dmg.sh [App.app ...]
-#     With no args, includes target/Viga.app and target/VigaController.app
-#     if present.
+#     With no args, includes target/Viga.app if present.
 #
 # Env:
 #   CODESIGN_IDENTITY="-"            "-" = ad-hoc (won't pass Gatekeeper); or a
@@ -30,7 +29,7 @@ VERSION="$(grep -m1 '^version' "$REPO_ROOT/Cargo.toml" | cut -d'"' -f2)"
 # Collect app bundles: explicit args, else the staged builds under target/.
 apps=("$@")
 if [ ${#apps[@]} -eq 0 ]; then
-    for a in "$REPO_ROOT/target/Viga.app" "$REPO_ROOT/target/VigaController.app"; do
+    for a in "$REPO_ROOT/target/Viga.app"; do
         [ -d "$a" ] && apps+=("$a")
     done
 fi
@@ -83,10 +82,7 @@ tell application "Finder"
     set icon size of theViewOptions to 96
     $bg_clause
     try
-      set position of item "Viga.app" of container window to {150, 150}
-    end try
-    try
-      set position of item "VigaController.app" of container window to {150, 320}
+      set position of item "Viga.app" of container window to {180, 230}
     end try
     set position of item "Applications" of container window to {450, 230}
     update without registering applications

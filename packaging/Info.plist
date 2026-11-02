@@ -14,8 +14,10 @@
     * NSAppleEventsUsageDescription IS a real purpose string and is included
       because macrdp drives AppleScript / System Events (Spotlight, paste).
 
-  LSUIElement=true makes this a background agent: no Dock icon, no menu bar.
-  The LaunchAgent (see launchagent.plist.template) is what actually runs it.
+  LSUIElement=true makes this a menu-bar/background agent: no Dock icon.
+  Double-clicking Viga.app launches the menu-bar controller (viga-controller),
+  while the LaunchAgent (see launchagent.plist.template) runs the server binary
+  (Contents/MacOS/viga).
   CFBundleIdentifier (__BUNDLE_ID__ = $BUNDLE_PREFIX.macrdp) is substituted by
   make-app.sh.
 -->
@@ -28,7 +30,7 @@
     <key>CFBundleIdentifier</key>
     <string>__BUNDLE_ID__</string>
     <key>CFBundleExecutable</key>
-    <string>__PRODUCT_ID__</string>
+    <string>viga-controller</string>
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleVersion</key>

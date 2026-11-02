@@ -192,9 +192,11 @@ struct SettingsView: View {
                 status
                 Spacer()
                 Button("Revert") { model.revert() }
+                    .help("Discards unapplied draft changes and reloads saved settings from config.env.")
                     .disabled(!model.isDirty)
                 Button("Apply") { model.apply() }
                     .keyboardShortcut("s", modifiers: .command)
+                    .help("Saves changed settings to config.env and restarts the server with them.")
                     .disabled(!model.isDirty)
             }
             .padding(12)
@@ -256,27 +258,29 @@ private struct ConnectionTab: View {
                         }
                         model.setAllowNetwork(on)
                     }))
+                .help("Listens on all network interfaces (0.0.0.0) so other devices on your local network can connect over RDP. Enable to allow remote access from other machines; default is off (loopback 127.0.0.1:3390 only).")
+                Text("Listens on all network interfaces (0.0.0.0) so other devices on your network can connect over RDP. Enable when accessing this Mac remotely; default is off (127.0.0.1, loopback only).")
+                    .font(.caption).foregroundStyle(.secondary)
                 HStack {
                     Text("Listening on")
                     Spacer()
                     Text(model.bindDisplay).foregroundColor(.secondary)
                 }
-                Text("Off = loopback only (127.0.0.1), reachable from this Mac only.")
-                    .font(.caption).foregroundColor(.secondary)
             }
             Section("Account") {
                 Button(model.controller.hasKeychainPassword()
                     ? "Change Account Password…" : "Set Account Password…") {
                     model.controller.setPassword()
                 }
-                Text("Stored in your login Keychain; RDP clients authenticate against your Mac account.")
-                    .font(.caption).foregroundColor(.secondary)
+                .help("Stores your macOS account password in your login Keychain so the background server can authenticate incoming RDP clients. Required before clients can connect; default is unset.")
+                Text("Stores your macOS account password in your login Keychain to authenticate RDP clients against your account. Set this before connecting; default is unset.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             Section("Quick setup") {
                 Button("Set Up Remote Desktop preset") { model.applyRemoteDesktopPreset() }
-                Text("Stages a headless virtual display + detach the physical panel + H.264 + the "
-                    + "app-switcher HUD. Review the Display/Video tabs, then Apply.")
-                    .font(.caption).foregroundColor(.secondary)
+                    .help("Stages recommended remote desktop settings: virtual display, physical panel detach, H.264 video, and the app-switcher HUD. Review tabs before applying; default is manual configuration.")
+                Text("Stages a headless virtual display, physical panel detach, H.264 video, and the app-switcher HUD into draft settings. Review tabs, then click Apply; default is manual setup.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)
@@ -294,26 +298,23 @@ private struct MultiUserTab: View {
         Form {
             Section("Multiple users") {
                 Toggle("Enable multi-user", isOn: $multiUser)
-                Text("Off: only the primary user (or whoever is on the console) is served; "
-                    + "other users are turned away. On: a user connecting while another is "
-                    + "active gets their own session. Additional (non-console) users are served "
-                    + "at their session's native resolution with no audio — a macOS limitation "
-                    + "that applies to every third-party remote-desktop app.")
-                    .font(.caption).foregroundColor(.secondary)
+                    .help("Allows concurrent remote sessions for separate macOS user accounts instead of turning them away. Additional sessions run without audio at native resolution; default is off.")
+                Text("Allows multiple users to connect simultaneously in separate sessions. Additional non-console users run at native resolution without audio due to macOS limits; default is off.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             Section("Primary user") {
                 TextField("account short name (optional)", text: $primaryUser)
                     .textFieldStyle(.roundedBorder)
-                Text("Always gets the full treatment: its own virtual display, dynamic "
-                    + "resolution, HiDPI and audio. Leave blank for no designated primary.")
-                    .font(.caption).foregroundColor(.secondary)
+                    .help("Designates which macOS account receives a dedicated virtual display, HiDPI, dynamic resolution, and audio under multi-user mode. Default is blank (no designated primary).")
+                Text("Designates a primary user who receives a dedicated virtual display, HiDPI, dynamic resolution, and audio. Leave blank if all sessions should be treated equally; default is blank.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             Section("Allow-list (optional)") {
                 TextField("comma-separated short names", text: $allowedUsers)
                     .textFieldStyle(.roundedBorder)
-                Text("If set, only these accounts may connect at all. Blank = any account that "
-                    + "passes authentication.")
-                    .font(.caption).foregroundColor(.secondary)
+                    .help("Restricts RDP access strictly to the specified comma-separated macOS account short names. Leave blank to allow any account that passes authentication; default is blank (all allowed).")
+                Text("Restricts RDP login access to specific comma-separated macOS short account names. Set this to whitelist accounts; default is blank (any authenticated account can connect).")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             Section {
                 Button("Save Policy… (requires admin)") {
@@ -325,13 +326,12 @@ private struct MultiUserTab: View {
                         ? "Saved — the broker applies it on the next connection."
                         : "Not saved (cancelled or the multi-user stack isn't installed)."
                 }
+                .help("Writes multi-user policy to /Library/Application Support/Viga/policy.env using administrator privileges. Applied by the broker on the next connection without restarting.")
                 if !status.isEmpty {
-                    Text(status).font(.caption).foregroundColor(.secondary)
+                    Text(status).font(.caption).foregroundStyle(.secondary)
                 }
-                Text("The broker reads /Library/Application Support/Viga/policy.env on each "
-                    + "connection, so changes take effect without a restart. Requires the "
-                    + "multi-user stack (packaging/install-multiuser.sh).")
-                    .font(.caption).foregroundColor(.secondary)
+                Text("Saves multi-user settings to /Library/Application Support/Viga/policy.env with admin privileges, applied by the broker on next connection. Requires packaging/install-multiuser.sh; default is unconfigured.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)
@@ -352,9 +352,9 @@ private struct VideoTab: View {
         Form {
             Section {
                 Toggle("H.264 video (EGFX / AVC420)", isOn: model.boolBinding("ENABLE_H264"))
-                Text("Streams the screen as H.264 — far less bandwidth than legacy bitmaps. "
-                    + "Recommended. Clients without an H.264 decoder fall back automatically.")
-                    .font(.caption).foregroundColor(.secondary)
+                    .help("Streams the screen encoded with hardware H.264 over EGFX instead of uncompressed bitmaps, drastically reducing bandwidth. Recommended for all modern clients; default is off.")
+                Text("Streams screen updates as hardware-accelerated H.264 video over EGFX for high frame rates with far less bandwidth. Recommended for all modern clients; default is off (legacy bitmaps).")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             Section("Bitrate") {
                 Stepper(value: Binding(
@@ -363,18 +363,21 @@ private struct VideoTab: View {
                     Text("Ceiling: \(model.bitrateMbps) Mbps")
                 }
                 .disabled(!model.bool("ENABLE_H264"))
+                .help("Sets the maximum H.264 video encoding bitrate ceiling in megabits per second. Increase on fast local networks for sharper video or decrease on slow connections; default is 6 Mbps.")
+                Text("Sets the maximum H.264 video bitrate ceiling. Increase on fast local networks for sharper picture quality or lower on slow connections; default is 6 Mbps.")
+                    .font(.caption).foregroundStyle(.secondary)
+
                 Toggle("Adaptive bitrate (lower under congestion)", isOn: model.boolBinding("ADAPTIVE_BITRATE"))
                     .disabled(!model.bool("ENABLE_H264"))
-                Text("The ceiling is the maximum. With Adaptive on, the server drops below it "
-                    + "under congestion (thin/lossy link) and climbs back when it clears; on a "
-                    + "clean link it stays at the ceiling. H.264 only.")
-                    .font(.caption).foregroundColor(.secondary)
+                    .help("Dynamically scales video bitrate below the ceiling during network queueing or packet loss and climbs back when clear. Enable on Wi-Fi or remote links to avoid freezes; default is off.")
+                Text("Dynamically lowers video bitrate under network congestion and restores it when the link clears. Enable on Wi-Fi or WAN connections to prevent stutter and freezes; default is off.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             Section {
                 Toggle("HiDPI capture (Retina pixels)", isOn: model.boolBinding("HIDPI"))
-                Text("Captures the primary display at backing (Retina) resolution — crisper, ~4× the "
-                    + "pixels. Best with H.264 and a fast client; mstsc can feel laggy at HiDPI.")
-                    .font(.caption).foregroundColor(.secondary)
+                    .help("Captures the physical display at full 2x Retina backing resolution (~4× pixels) for crisp text. Enable on high-DPI client displays; disables live client resize; default is off.")
+                Text("Captures the primary display at native 2x Retina resolution for razor-sharp text. Best on fast links with H.264; mstsc can feel laggy and live client resize is disabled; default is off.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)
@@ -387,9 +390,9 @@ private struct AudioTab: View {
         Form {
             Section {
                 Toggle("AAC audio", isOn: model.boolBinding("ENABLE_AAC"))
-                Text("Compresses forwarded audio as AAC-LC (~11× less bandwidth than PCM). Clients "
-                    + "without AAC fall back to PCM. Adds ~40–50 ms latency, so it's off by default.")
-                    .font(.caption).foregroundColor(.secondary)
+                    .help("Compresses forwarded system audio using AAC-LC (~128 kbps vs ~1.4 Mbps PCM). Enable on remote or metered connections; adds ~40–50 ms latency so default is off (uncompressed PCM).")
+                Text("Compresses forwarded audio as AAC-LC (~11× less bandwidth than PCM). Enable over slow or remote connections; adds ~40–50 ms encoder latency, so default is off (uncompressed PCM).")
+                    .font(.caption).foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)
@@ -402,9 +405,10 @@ private struct DisplayTab: View {
         Form {
             Section("Virtual display") {
                 Toggle("Headless virtual display", isOn: model.boolBinding("VIRTUAL_DISPLAY"))
-                Text("Serves a headless display at the resolution below instead of mirroring the "
-                    + "physical panel — the local Mac screen stays free.")
-                    .font(.caption).foregroundColor(.secondary)
+                    .help("Attaches an independent virtual display for remote clients instead of mirroring the local screen. Enable for headless use or remote privacy; default is off.")
+                Text("Attaches an independent virtual monitor for the remote session instead of mirroring the physical screen, leaving the Mac display free. Enable for headless use; default is off.")
+                    .font(.caption).foregroundStyle(.secondary)
+
                 Picker("Resolution", selection: Binding(
                     get: { model.resolution }, set: { model.setResolution($0) })) {
                     ForEach(AppController.resolutions, id: \.2) { w, h, label in
@@ -412,6 +416,9 @@ private struct DisplayTab: View {
                     }
                 }
                 .disabled(!model.bool("VIRTUAL_DISPLAY"))
+                .help("Sets the starting resolution of the headless virtual display. Change to match your remote client monitor's resolution; default is 1920 × 1080 (1080p).")
+                Text("Sets the initial resolution of the virtual display. Change to match your client display's resolution and aspect ratio; default is 1920 × 1080 (1080p).")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             Section("Primary screen (while connected)") {
                 Picker("Physical panel", selection: Binding(
@@ -422,32 +429,34 @@ private struct DisplayTab: View {
                     Text("Blank — keep apps on Mac (can't lock)").tag("capture")
                 }
                 .pickerStyle(.radioGroup)
-                Text("Detach/Blank auto-enable the virtual display. “Blank (can't lock)” uses capture — "
-                    + "while engaged the Mac CANNOT be locked. “Blank (lockable)” shields with a black "
-                    + "window and stays lockable.")
-                    .font(.caption).foregroundColor(.secondary)
+                .help("Controls physical monitors while connected. Detach disables panels and moves windows to remote; Shield covers with a lockable black window; Capture gamma-blacks displays. Experimental/Advanced: Detach/Capture carry OS display risks and Capture blocks locking; default is Keep local screen on.")
+                Text("Experimental/Advanced: Controls the physical Mac screen while connected. Detach disables panels and moves apps to remote; Shield blanks with a lockable black window; Capture gamma-blacks but prevents locking. Default is Keep local screen on.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             Section("Lock while away (experimental)") {
                 let headless = model.primaryMode != "none"
                 Toggle("Lock the Mac when the last client disconnects",
                        isOn: model.boolBinding("LOCK_ON_DISCONNECT"))
                     .disabled(!headless)
+                    .help("Experimental: Launches the screen saver ~25 s after the last client disconnects, locking the Mac if password requirement is set to Immediately in macOS settings. Default is off.")
+                Text("Experimental: Starts the screen saver ~25 s after the last client disconnects to lock the Mac (requires password set to Immediately in macOS Lock Screen settings). Default is off.")
+                    .font(.caption).foregroundStyle(.secondary)
+
                 Toggle("Unlock it automatically when a client reconnects",
                        isOn: model.boolBinding("AUTO_UNLOCK"))
                     .disabled(!headless)
+                    .help("Experimental/Advanced (Risky): Automatically types your stored account password into the macOS lock screen on RDP reconnect. Anyone physically present at the Mac gains full desktop access while unlocked; default is off.")
+                Text("Experimental/Advanced (Risky): Automatically types your account password into the lock screen on reconnect so you can access a locked Mac remotely. Anyone physically at the Mac has full desktop access while unlocked; default is off.")
+                    .font(.caption).foregroundStyle(.secondary)
+
                 if !headless {
                     Text("Needs one of the Detach/Blank modes above.")
-                        .font(.caption).foregroundColor(.secondary)
+                        .font(.caption).foregroundStyle(.secondary)
                 } else if model.bool("LOCK_ON_DISCONNECT") && !model.bool("AUTO_UNLOCK") {
                     Text("Without automatic unlock you'll need to be at the Mac to unlock it — "
                         + "a remote-only Mac would be unreachable once it locks.")
                         .font(.caption).foregroundColor(.orange)
                 }
-                Text("Locking starts the screen saver about 25 s after you leave; it's only a real lock "
-                    + "if “Require password after screen saver begins” is set to Immediately "
-                    + "(Lock Screen settings). Automatic unlock types your account password into the "
-                    + "lock screen — while it's unlocked, anyone at the Mac has your desktop.")
-                    .font(.caption).foregroundColor(.secondary)
             }
         }
         .formStyle(.grouped)
@@ -464,20 +473,34 @@ private struct InputTab: View {
                         Text(label).tag(spec)
                     }
                 }
-                Text("Auto-detected from the client by default. Pick one to force it; the Mac's own "
-                    + "input source is never changed.")
-                    .font(.caption).foregroundColor(.secondary)
+                .help("Translates client typing keys to Unicode characters using this layout without changing the Mac's own input source. Select to force a layout if auto-detection fails; default is Auto-detected (US/no translation).")
+                Text("Translates client typing keys to Unicode characters using this layout without changing the Mac's own input source. Select to force a layout if auto-detection fails; default is Auto-detected.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             Section("Windows shortcuts") {
                 Toggle("Remap Ctrl → Cmd (copy/paste etc.)", isOn: model.boolBinding("MAP_CTRL_TO_CMD"))
+                    .help("Remaps standard Windows shortcuts (Ctrl+C, Ctrl+V, Ctrl+Z, etc.) to Mac Command equivalents for Windows muscle memory. Standalone terminals are auto-excluded; default is off.")
+                Text("Remaps Windows editing shortcuts like Ctrl+C and Ctrl+V to Command equivalents for Windows muscle memory. Standalone terminals are automatically excluded; default is off.")
+                    .font(.caption).foregroundStyle(.secondary)
                 if model.bool("MAP_CTRL_TO_CMD") {
                     ExcludeAppsView(model: model)
                 }
             }
             Section("App switching") {
                 Toggle("Option+Tab switches apps", isOn: model.boolBinding("ALT_TAB_SWITCH"))
+                    .help("Treats Option+Tab (sent as Alt+Tab by PC clients) as Cmd+Tab to cycle macOS applications. Enable if your client traps the Windows key; default is off.")
+                Text("Allows Option+Tab (sent by PC clients as Alt+Tab) to cycle running apps like Cmd+Tab. Enable if your client intercepts Windows+Tab; default is off.")
+                    .font(.caption).foregroundStyle(.secondary)
+
                 Toggle("App-switcher HUD overlay", isOn: model.boolBinding("APP_SWITCHER_HUD"))
+                    .help("Displays an on-screen application icon overlay on the remote screen when cycling apps with Cmd+Tab or Option+Tab. Enable for visual feedback; default is off.")
+                Text("Draws an on-screen application icon row during Cmd+Tab and Option+Tab switching so you can see which app is selected. Enable for visual feedback; default is off.")
+                    .font(.caption).foregroundStyle(.secondary)
+
                 Toggle("Un-minimize on Cmd+Tab", isOn: model.boolBinding("UNMINIMIZE"))
+                    .help("Automatically restores and un-minimizes windows from the Dock when cycling to an app via Cmd+Tab. Enable for Windows-style window restoration; default is off (native macOS behavior).")
+                Text("Automatically restores minimized windows from the Dock when switching to an app via Cmd+Tab. Enable if you want minimized windows restored on switch; default is off (native macOS behavior).")
+                    .font(.caption).foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)
@@ -490,23 +513,30 @@ private struct ExcludeAppsView: View {
         let custom = model.excludeList().filter { bundle in
             !AppController.remapExcludeApps.contains { $0.0 == bundle }
         }
-        Text("Keep Ctrl unmapped in these apps (e.g. editors with an embedded terminal, so Ctrl+C "
-            + "stays SIGINT). Standalone terminals are auto-excluded.")
-            .font(.caption).foregroundColor(.secondary)
+        Text("Keep Ctrl unmapped in these apps so embedded terminals and native shortcuts stay intact. Standalone terminals are automatically excluded; default is unexcluded.")
+            .font(.caption).foregroundStyle(.secondary)
         ForEach(AppController.remapExcludeApps, id: \.0) { bundle, label in
             Toggle(label, isOn: Binding(
                 get: { model.isExcluded(bundle) },
                 set: { model.toggleExclude(bundle, $0) }))
+            .help("Keeps Ctrl unmapped in \(label) so embedded terminals and native Ctrl shortcuts remain untouched. Default is unexcluded.")
+            Text("Keeps Ctrl unmapped in \(label) (e.g. so Ctrl+C stays SIGINT in integrated terminals); default is unexcluded.")
+                .font(.caption).foregroundStyle(.secondary)
         }
         ForEach(custom, id: \.self) { bundle in
             Toggle(bundle, isOn: Binding(
                 get: { model.isExcluded(bundle) },
                 set: { model.toggleExclude(bundle, $0) }))
+            .help("Keeps Ctrl unmapped in \(bundle) so native Ctrl shortcuts remain untouched. Default is unexcluded.")
+            Text("Keeps Ctrl unmapped in \(bundle); default is unexcluded.")
+                .font(.caption).foregroundStyle(.secondary)
         }
         HStack {
             Button("Add app…") { model.addExcludeApp() }
+                .help("Select an application bundle from /Applications to add to the Ctrl→Cmd exclusion list.")
             if !model.excludeList().isEmpty {
                 Button("Clear list") { model.setExcludeList([]) }
+                    .help("Removes all applications from the custom Ctrl→Cmd exclusion list.")
             }
         }
     }
@@ -517,24 +547,32 @@ private struct RedirectionTab: View {
     var body: some View {
         Form {
             Text("The connecting client must also opt in to each redirection.")
-                .font(.caption).foregroundColor(.secondary)
+                .font(.caption).foregroundStyle(.secondary)
             Section("Drive") {
                 Toggle("Drive redirection", isOn: model.boolBinding("ENABLE_DRIVE_REDIRECTION"))
-                Text("The client's drive mounts on the Mac as a real volume (read-write).")
-                    .font(.caption).foregroundColor(.secondary)
+                    .help("Mounts redirected client drives as real read-write NFS volumes in Finder. Enable to transfer and edit client files from your Mac; client must also opt in; default is off.")
+                Text("Mounts redirected client folders and drives as read-write volumes in Finder using an in-process NFS server. Enable to browse client files (client must opt in); default is off.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             Section("Smart card") {
                 Toggle("Smart-card redirection", isOn: model.boolBinding("ENABLE_SMARTCARD_REDIRECTION"))
+                    .help("Forwards the client's smart card reader over MS-RDPESC to macOS PC/SC applications. Requires the one-time IFD handler installation and an attached USB trigger device; default is off.")
+                Text("Forwards client smart-card readers to macOS PC/SC apps for authentication. Requires one-time IFD handler install and an attached USB trigger device (client must opt in); default is off.")
+                    .font(.caption).foregroundStyle(.secondary)
                 Button("Install smart-card handler…") { model.controller.installSmartcardHandler() }
-                Text("The handler must be installed once (needs admin + a USB trigger device).")
-                    .font(.caption).foregroundColor(.secondary)
+                    .help("Installs the macrdp PC/SC driver bundle into /usr/local/libexec/SmartCardServices/drivers with administrator privileges.")
+                Text("Installs the IFD driver into system directories and binds it to your chosen USB trigger device. Required once before using smart cards; default is not installed.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             Section("Camera") {
                 Toggle("Camera redirection", isOn: model.boolBinding("ENABLE_CAMERA_REDIRECTION"))
+                    .help("Streams the client webcam over MS-RDPECAM and presents it as a native “macrdp Camera” in Zoom, Photo Booth, and FaceTime. Requires one-time system extension activation; default is off.")
+                Text("Forwards the client webcam over MS-RDPECAM to appear as “macrdp Camera” in Photo Booth, Zoom, and FaceTime. Requires one-time system extension install (client must opt in); default is off.")
+                    .font(.caption).foregroundStyle(.secondary)
                 Button("Enable macrdp Camera…") { model.controller.enableCameraRedirection() }
-                Text("Presents the client's webcam as a “macrdp Camera” in Photo Booth / Zoom / "
-                    + "FaceTime. The system extension must be enabled once.")
-                    .font(.caption).foregroundColor(.secondary)
+                    .help("Installs and activates the CoreMediaIO camera system extension in macOS System Settings so apps can use the redirected webcam.")
+                Text("Installs and activates the CoreMediaIO system extension needed to register “macrdp Camera” with macOS. Must be approved once in System Settings; default is not installed.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)
@@ -547,27 +585,38 @@ private struct AdvancedTab: View {
         Form {
             Section("UDP multitransport (experimental)") {
                 Toggle("Offer UDP multitransport", isOn: model.boolBinding("ENABLE_UDP_MULTITRANSPORT"))
+                    .help("Experimental/Advanced: Binds an auxiliary reliable UDP transport (MS-RDPEMT) on the same port alongside TCP. Enable for lower latency on clean networks; default is off.")
+                Text("Experimental/Advanced: Offers an auxiliary reliable UDP listener on the same port for supported RDP clients. Best for low-latency LAN connections; default is off.")
+                    .font(.caption).foregroundStyle(.secondary)
+
                 Toggle("Move video onto UDP (clean link only)", isOn: model.boolBinding("UDP_MIGRATE_EGFX"))
                     .disabled(!model.bool("ENABLE_UDP_MULTITRANSPORT"))
-                Text("Moving video onto the reliable UDP tunnel helps on a clean, low-latency link, "
-                    + "but under packet loss the picture can freeze until reconnect (audio stays on "
-                    + "TCP). Auto-enables H.264. LAN/Wi-Fi only.")
-                    .font(.caption).foregroundColor(.secondary)
+                    .help("Experimental/Advanced: Migrates the H.264 video stream onto the reliable UDP tunnel via Soft-Sync. Use only on clean, low-latency local networks; packet loss can freeze video; default is off.")
+                Text("Experimental/Advanced: Moves H.264 video onto the reliable UDP tunnel via Soft-Sync. Use only on clean, low-latency LANs; packet loss can freeze video until reconnect; default is off.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             Section("Diagnostics") {
                 Toggle("Live statistics endpoint", isOn: model.boolBinding("STATS_ENDPOINT"))
-                Text("Lets the Status tab show live video bitrate, link RTT and frame-rate. "
-                    + "Loopback-only (127.0.0.1), read-only, no disk writes. Takes effect after Apply.")
-                    .font(.caption).foregroundColor(.secondary)
+                    .help("Exposes an in-memory loopback telemetry endpoint (127.0.0.1:40245) used by the Status tab to display live bitrate, link RTT, queue delay, and FPS. Default is off.")
+                Text("Enables a read-only loopback telemetry endpoint (127.0.0.1:40245) so the Status tab can display live H.264 bitrate, round-trip time, and FPS. Takes effect on Apply; default is off.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             Section("Extra flags") {
                 TextField("Extra flags", text: model.stringBinding("EXTRA_FLAGS"), prompt: Text("e.g. --bitrate 6"))
-                Text("Passed verbatim to the server for anything not covered above.")
-                    .font(.caption).foregroundColor(.secondary)
+                    .help("Advanced: Passes custom command-line arguments directly to the server binary (e.g. --fps 60 or --cursor-scale 1.5). Default is empty.")
+                Text("Advanced: Passes additional command-line flags verbatim to the server binary for options not exposed in the GUI. Default is empty.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             Section {
                 Button("Edit config.env directly…") { model.controller.editConfig() }
+                    .help("Opens ~/Library/Application Support/Viga/config.env in your default text editor to inspect or modify all settings directly.")
+                Text("Opens config.env in your default editor for direct access to all configuration variables. Changes take effect on next server restart; default is managed by GUI.")
+                    .font(.caption).foregroundStyle(.secondary)
+
                 Button("Open Logs") { model.controller.openLogs() }
+                    .help("Opens the server log (~/Library/Logs/viga.log) to inspect real-time connection events, diagnostic traces, and errors.")
+                Text("Opens the server log (~/Library/Logs/viga.log) in Console or your text editor to diagnose connection issues, authentication events, and errors.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
         }
         .formStyle(.grouped)
@@ -576,44 +625,77 @@ private struct AdvancedTab: View {
 
 private struct PermissionsTab: View {
     @ObservedObject var model: SettingsModel
-    @State private var screen: Bool?
-    @State private var accessibility: Bool?
+    @State private var screen: Bool = Permissions.isScreenRecordingGranted
+    @State private var accessibility: Bool = Permissions.isAccessibilityGranted
+    @State private var automation: Bool = Permissions.isAutomationGranted
 
     var body: some View {
         Form {
-            Text("Viga needs these grants (owned by the server binary, not this controller). "
-                + "Status is read from the server log.")
-                .font(.caption).foregroundColor(.secondary)
+            Text("Viga requires Screen Recording, Accessibility, and System Events Automation permissions. Grants apply to both the controller and the server.")
+                .font(.caption).foregroundStyle(.secondary)
             Section("Screen Recording") {
-                permRow(granted: screen) { model.controller.openScreenRecording() }
+                permRow(granted: screen) { Permissions.openScreenRecordingSettings() }
+                Text("Required for the server to capture and stream the display to remote clients. Grant this permission to Viga.app in System Settings.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
             Section("Accessibility") {
-                permRow(granted: accessibility) { model.controller.openAccessibility() }
+                permRow(granted: accessibility) { Permissions.openAccessibilitySettings() }
+                Text("Required to inject keyboard and mouse events and manage window focus during remote sessions. Grant this to Viga.app in System Settings.")
+                    .font(.caption).foregroundStyle(.secondary)
             }
-            Button("Refresh status") { refresh() }
+            Section("System Events Automation") {
+                permRow(granted: automation) { Permissions.openAutomationSettings() }
+                Text("Required to forward macOS shortcuts (Spotlight, app switching) and handle remote paste.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            Section {
+                HStack(spacing: 12) {
+                    Button("Request all") {
+                        Permissions.requestAll()
+                        for delay in [1.0, 3.0, 5.0] {
+                            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { refresh() }
+                        }
+                    }
+                    .help("Triggers Screen Recording, Accessibility, and System Events Automation prompts in sequence.")
+
+                    Button("Open System Settings") {
+                        Permissions.openSystemSettingsForMissing()
+                        for delay in [2.0, 5.0] {
+                            DispatchQueue.main.asyncAfter(deadline: .now() + delay) { refresh() }
+                        }
+                    }
+                    .help("Opens System Settings for any missing permissions.")
+
+                    Spacer()
+
+                    Button("Refresh status") { refresh() }
+                        .help("Re-checks permission status.")
+                }
+            }
         }
         .formStyle(.grouped)
         .onAppear(perform: refresh)
+        .onReceive(Timer.publish(every: 2.0, on: .main, in: .common).autoconnect()) { _ in
+            refresh()
+        }
     }
 
     private func refresh() {
-        let ps = model.controller.permissionStatus()
-        screen = ps.screen
-        accessibility = ps.accessibility
+        screen = Permissions.isScreenRecordingGranted
+        accessibility = Permissions.isAccessibilityGranted
+        automation = Permissions.isAutomationGranted
     }
 
-    @ViewBuilder private func permRow(granted: Bool?, open: @escaping () -> Void) -> some View {
+    @ViewBuilder private func permRow(granted: Bool, open: @escaping () -> Void) -> some View {
         HStack {
-            switch granted {
-            case .some(true):
+            if granted {
                 Label("Granted", systemImage: "checkmark.circle.fill").foregroundColor(.green)
-            case .some(false):
+            } else {
                 Label("Not granted", systemImage: "xmark.circle.fill").foregroundColor(.red)
-            case .none:
-                Label("Unknown — open to grant", systemImage: "questionmark.circle").foregroundColor(.secondary)
             }
             Spacer()
             Button("Open System Settings…", action: open)
+                .help("Opens macOS System Settings to Privacy & Security to grant permission.")
         }
     }
 }

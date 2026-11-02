@@ -13,13 +13,17 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     // path without touching the status bar (which needs a GUI app context).
     lazy var statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
 
-    /// The server's LaunchAgent label, derived from this controller's own bundle
-    /// id by stripping the ".controller" suffix — so whatever BUNDLE_PREFIX the
-    /// app was built with, the controller drives the matching agent. Falls back
-    /// to the default prefix for unbundled `swift run` during development.
+    /// The server's LaunchAgent label, equal to this controller's own bundle
+    /// id (stripping a legacy ".controller" suffix if present) — so whatever
+    /// BUNDLE_PREFIX the app was built with, the controller drives the matching
+    /// agent. Falls back to the default bundle id for unbundled `swift run`
+    /// during development.
     let label: String = {
-        if let bid = Bundle.main.bundleIdentifier, bid.hasSuffix(".controller") {
-            return String(bid.dropLast(".controller".count))
+        if let bid = Bundle.main.bundleIdentifier {
+            if bid.hasSuffix(".controller") {
+                return String(bid.dropLast(".controller".count))
+            }
+            return bid
         }
         return "ca.nazmi.portico"
     }()
@@ -41,6 +45,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
     /// The tabbed Settings window (SettingsWindow.swift); nil while closed.
     var settingsWindowController: SettingsWindowController?
 
+    /// The standalone Permissions window (Permissions.swift); nil while closed.
+    var permissionsWindowController: PermissionsWindowController?
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory) // menu-bar only, no Dock icon
         installMainMenu() // so the Settings window's text fields get edit shortcuts
@@ -55,6 +62,10 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         refreshGlyph()
         timer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
             self?.refreshGlyph()
+        }
+        if !UserDefaults.standard.bool(forKey: "permissionsOnboarded") {
+            UserDefaults.standard.set(true, forKey: "permissionsOnboarded")
+            showPermissions()
         }
     }
 
@@ -98,19 +109,9 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
             .split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
     }
 
-    /// Latest TCC grant state the server logged (nil = not seen in recent log).
-    /// The server logs "<X> permission already granted" / "<X> permission NOT
-    /// granted" at startup; we can't query another process's TCC directly.
+    /// TCC grant state for the app (controller and server share bundle id ca.nazmi.portico).
     func permissionStatus() -> (screen: Bool?, accessibility: Bool?) {
-        var screen: Bool?
-        var ax: Bool?
-        for line in logTail() { // later lines win → most recent startup
-            if line.contains("Screen Recording permission already granted") { screen = true } else if line
-                .contains("Screen Recording permission NOT granted") { screen = false }
-            if line.contains("Accessibility permission already granted") { ax = true } else if line
-                .contains("Accessibility permission NOT granted") { ax = false }
-        }
-        return (screen, ax)
+        (Permissions.isScreenRecordingGranted, Permissions.isAccessibilityGranted)
     }
 
     /// Most recent error worth surfacing (auth failure / port in use / panic).
@@ -152,6 +153,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
         // Show the tabbed Settings window (where all the config options now live).
         menu.addItem(item("Show Viga…", #selector(showSettings)))
+        menu.addItem(item("Grant Permissions…", #selector(showPermissions)))
         menu.addItem(.separator())
 
         let running = st.pid != nil
@@ -180,7 +182,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         // password, write + register the LaunchAgent — no Terminal step needed.
         guard let serverApp = locateServerApp() else {
             alert(style: .warning, "Can't find Viga.app",
-                  "Move both Viga.app and Viga Controller into /Applications "
+                  "Move Viga.app into /Applications "
                   + "(or ~/Applications), then click Start again.")
             return
         }
@@ -234,7 +236,7 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
         guard let serverApp = locateServerApp() else {
             FileHandle.standardError.write(Data(
-                "error: Viga.app not found next to the controller or in /Applications\n".utf8))
+                "error: Viga.app not found\n".utf8))
             return 1
         }
         ensureConfigExists()
@@ -251,16 +253,22 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     // MARK: - Self-install
 
-    /// Locate the server bundle (`macrdp.app`): next to this controller first
-    /// (the usual case — both dragged into the same folder), then the standard
-    /// install locations.
+    /// Locate the server bundle (`Viga.app`): resolves to its own enclosing
+    /// Viga.app first, then falls back to standard install locations.
     func locateServerApp() -> URL? {
+        let fm = FileManager.default
+        let mainBundle = Bundle.main.bundleURL
+        let enclosingApp = Bundle.main.executableURL?
+            .deletingLastPathComponent() // MacOS
+            .deletingLastPathComponent() // Contents
+            .deletingLastPathComponent() // Viga.app
         let candidates = [
-            Bundle.main.bundleURL.deletingLastPathComponent().appendingPathComponent("Viga.app"),
+            mainBundle,
+            enclosingApp,
+            mainBundle.deletingLastPathComponent().appendingPathComponent("Viga.app"),
             URL(fileURLWithPath: "/Applications/Viga.app"),
             home.appendingPathComponent("Applications/Viga.app"),
-        ]
-        let fm = FileManager.default
+        ].compactMap { $0 }
         return candidates.first {
             fm.fileExists(atPath: $0.appendingPathComponent("Contents/MacOS/viga").path)
         }
@@ -331,16 +339,20 @@ final class AppController: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc func setPassword() { promptAndStorePassword() }
 
+    @objc func showPermissions() {
+        if permissionsWindowController == nil {
+            permissionsWindowController = PermissionsWindowController { [weak self] in
+                self?.permissionsWindowController = nil
+                if self?.settingsWindowController?.window?.isVisible != true {
+                    NSApp.setActivationPolicy(.accessory)
+                }
+            }
+        }
+        permissionsWindowController?.show()
+    }
+
     func remindPermissions() {
-        let a = NSAlert()
-        a.messageText = "Grant Viga two permissions"
-        a.informativeText = "Viga needs Screen Recording (to share the display) and "
-            + "Accessibility (to forward keyboard/mouse). Enable Viga.app in System "
-            + "Settings → Privacy & Security, then it'll work."
-        a.addButton(withTitle: "Open Privacy Settings")
-        a.addButton(withTitle: "Later")
-        NSApp.activate(ignoringOtherApps: true)
-        if a.runModal() == .alertFirstButtonReturn { openScreenRecording() }
+        showPermissions()
     }
 
     func alert(style: NSAlert.Style, _ message: String, _ info: String) {

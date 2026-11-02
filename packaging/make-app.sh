@@ -11,6 +11,7 @@
 #   APP_DIR=/Applications                 # where to install (default /Applications)
 #   CODESIGN_IDENTITY="-"                 # "-" = ad-hoc; or a Developer ID name
 #   SKIP_BUILD=1                          # reuse an existing release binary
+#   SKIP_GUI=1                            # skip building the Swift GUI controller/helpers
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -145,14 +146,29 @@ else
     echo "==> WARNING: ifd-handler dylib not found; smart-card handler NOT embedded (unset SKIP_BUILD?)" >&2
 fi
 
-# 2d. Embed the app-switcher HUD helper (--app-switcher-hud). A small Swift
+# 2d. Build GUI components (macrdptray controller, macrdphud, macrdpshield).
+if [ "${SKIP_GUI:-0}" != "1" ]; then
+    echo "==> swift build -c release (gui)"
+    ( cd "$REPO_ROOT/gui" && swift build -c release )
+fi
+
+# 2e. Embed the menu-bar controller as Contents/MacOS/viga-controller (double-clicking
+#     Viga.app opens the controller; LSUIElement=true keeps it menu-bar-only).
+#     Signed before the outer bundle is sealed.
+TRAY_BIN="$REPO_ROOT/gui/.build/release/macrdptray"
+if [ -f "$TRAY_BIN" ]; then
+    cp "$TRAY_BIN" "$STAGE/Contents/MacOS/viga-controller"
+    chmod +x "$STAGE/Contents/MacOS/viga-controller"
+    codesign --force --options runtime $TS -s "$IDENTITY" "$STAGE/Contents/MacOS/viga-controller"
+    echo "==> embedded viga-controller (menu-bar controller)"
+else
+    echo "==> WARNING: macrdptray not found; viga-controller NOT embedded (unset SKIP_GUI?)" >&2
+fi
+
+# 2f. Embed the app-switcher HUD helper (--app-switcher-hud). A small Swift
 #     executable built from gui/; macrdp spawns it from Contents/Resources/macrdphud
 #     (see locate_hud_helper in src/app/helpers.rs). Signed before the outer bundle is
 #     sealed so the deep signature stays valid + it passes notarization.
-if [ "${SKIP_BUILD:-0}" != "1" ]; then
-    echo "==> swift build -c release (macrdphud)"
-    ( cd "$REPO_ROOT/gui" && swift build -c release --product macrdphud )
-fi
 HUD_BIN="$REPO_ROOT/gui/.build/release/macrdphud"
 if [ -f "$HUD_BIN" ]; then
     cp "$HUD_BIN" "$STAGE/Contents/Resources/macrdphud"
@@ -160,17 +176,13 @@ if [ -f "$HUD_BIN" ]; then
     codesign --force --options runtime $TS -s "$IDENTITY" "$STAGE/Contents/Resources/macrdphud"
     echo "==> embedded macrdphud (app-switcher HUD helper)"
 else
-    echo "==> WARNING: macrdphud not found; app-switcher HUD NOT embedded (unset SKIP_BUILD?)" >&2
+    echo "==> WARNING: macrdphud not found; app-switcher HUD NOT embedded (unset SKIP_BUILD / SKIP_GUI?)" >&2
 fi
 
-# 2e. Embed the black shield-window helper (--shield-primary). Same shape as the
+# 2g. Embed the black shield-window helper (--shield-primary). Same shape as the
 #     HUD helper: a small Swift executable macrdp spawns from
 #     Contents/Resources/macrdpshield (see locate_shield_helper in src/app/helpers.rs),
 #     signed before the outer bundle seal.
-if [ "${SKIP_BUILD:-0}" != "1" ]; then
-    echo "==> swift build -c release (macrdpshield)"
-    ( cd "$REPO_ROOT/gui" && swift build -c release --product macrdpshield )
-fi
 SHIELD_BIN="$REPO_ROOT/gui/.build/release/macrdpshield"
 if [ -f "$SHIELD_BIN" ]; then
     cp "$SHIELD_BIN" "$STAGE/Contents/Resources/macrdpshield"
@@ -178,10 +190,10 @@ if [ -f "$SHIELD_BIN" ]; then
     codesign --force --options runtime $TS -s "$IDENTITY" "$STAGE/Contents/Resources/macrdpshield"
     echo "==> embedded macrdpshield (shield-window helper)"
 else
-    echo "==> WARNING: macrdpshield not found; --shield-primary will REFUSE to start (unset SKIP_BUILD?)" >&2
+    echo "==> WARNING: macrdpshield not found; --shield-primary will REFUSE to start (unset SKIP_BUILD / SKIP_GUI?)" >&2
 fi
 
-# 2f. Embed the virtual display host helper (MACRDP_DISPLAY_HOST=1): one process
+# 2h. Embed the virtual display host helper (MACRDP_DISPLAY_HOST=1): one process
 #     per virtual display, so a display can be replaced between connections
 #     (see src/virtual_display/host.rs). Plain Objective-C, no Xcode project.
 DISPLAY_HOST_BIN="$REPO_ROOT/target/display-host/macrdpdisplay"
@@ -201,7 +213,7 @@ else
     echo "==> WARNING: macrdpdisplay not found; MACRDP_DISPLAY_HOST=1 will fail (unset SKIP_BUILD?)" >&2
 fi
 
-# 2g. Per-user setup files the installer package's postinstall runs for the
+# 2i. Per-user setup files the installer package's postinstall runs for the
 #     console user (LaunchAgent + seeded config.env).
 mkdir -p "$STAGE/Contents/Resources/setup"
 cp "$REPO_ROOT/packaging/install-launchagent.sh" "$REPO_ROOT/packaging/launchagent.plist.template" \
@@ -216,10 +228,13 @@ if [ -n "$PROVISION_PROFILE" ]; then
     echo "==> embedded provisioning profile"
 fi
 echo "==> codesign (hardened runtime, ts: $TS${ENT_ARG:+, entitlements})"
-# Entitlements go on the main executable (which actually runs) and the bundle.
-# The other signed items (IFD dylib/bundle, macrdphud, macrdpshield) deliberately
-# get NO entitlements — only macrdp needs the USB host-controller capability.
-codesign --force --options runtime $TS $ENT_ARG -s "$IDENTITY" "$STAGE/Contents/MacOS/$PRODUCT_ID"
+# Entitlements go on the server binary (which actually runs) and the outer bundle.
+# The other signed items (viga-controller, IFD dylib/bundle, macrdphud, macrdpshield,
+# macrdpdisplay) deliberately get NO entitlements — only macrdp needs the USB
+# host-controller capability.
+# -i pins the server's signing identifier to the bundle id: it is no longer the bundle's main
+# executable, so codesign would otherwise use "viga" and TCC would drop the existing grants.
+codesign --force --options runtime $TS $ENT_ARG -i "$BUNDLE_ID" -s "$IDENTITY" "$STAGE/Contents/MacOS/$PRODUCT_ID"
 codesign --force --options runtime $TS $ENT_ARG -s "$IDENTITY" "$STAGE"
 codesign --verify --deep --strict "$STAGE"
 
