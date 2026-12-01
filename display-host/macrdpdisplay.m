@@ -131,9 +131,14 @@ static NSString *commit(unsigned pw, unsigned ph, unsigned scale) {
   if (scale != 1 && scale != 2) return @"err scale must be 1 or 2";
   if (pw == 0 || ph == 0 || pw > 8192 || ph > 8192) return @"err pixel size out of range";
   if ((pw % scale) || (ph % scale)) return @"err pixel size not divisible by scale";
-  if (gPinned) return @"err needs-replace";
   unsigned ptw = pw / scale, pth = ph / scale, cur[4] = {0};
   CGDirectDisplayID did = gDisplay.displayID;
+  // A pinned host can't change mode, but asking for the mode it is already in is
+  // not a change: answer it, or a same-size reconnect would rebuild the display.
+  if (gPinned) {
+    if (scale == 1 ? oneXIs(did, pw, ph, cur) : currentIs(did, ptw, pw, cur)) return okReply(did, cur);
+    return @"err needs-replace";
+  }
 
   if (scale == 1) {
     if (oneXIs(did, pw, ph, cur)) return okReply(did, cur);

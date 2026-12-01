@@ -745,15 +745,47 @@ impl CaptureDisplay {
             }
             crate::multimon::set(layout);
         }
+        let primary_plan = monitor_plans
+            .filter(|_| crate::multimon::current().is_some())
+            .map(|plans| plans[0].plan.clone());
+        let plan = primary_plan.or_else(|| self.client_advert.as_ref().map(|advert| {
+            crate::negotiator::display::plan_display(crate::negotiator::display::ClientMonitor {
+                width_px: u32::from(width),
+                height_px: u32::from(height),
+                desktop_scale_pct: advert.scale_pct.load(Ordering::Relaxed),
+            })
+        }));
+        // A new connection checks the previous connection's record of what was
+        // applied against the display itself: it may have been swapped,
+        // discarded or left at another size since (2026-12-01: a stale record
+        // kept a 1194×868 display serving a 3436×2670 session). When the
+        // display really is in the planned mode the record stands, so a
+        // same-size reconnect still skips the re-mode and its window gather.
+        if may_replace {
+            // The plan's 1× fallback (Retina not published) is a valid
+            // outcome of the same plan, not a mismatch.
+            if let Some(modes) = plan.as_ref().and_then(|p| vd.plan_modes(p)) {
+                if !modes.iter().any(|&m| vd.is_in_mode(m)) {
+                    self.applied_plan = None;
+                }
+            }
+        }
         // A replacement display built in the background (see
         // `VirtualDisplay::begin_deferred_swap`): a new connection waits for it
         // so the two cannot race; a reactivation adopts it once it is ready.
+        // One built for a mode this session no longer wants (the client
+        // reconnected at another size meanwhile) is discarded, not adopted.
         let mut swapped = false;
         if vd.swap_pending() {
-            match vd.complete_pending_swap(may_replace) {
-                Some(Ok(())) => swapped = true,
+            let wanted = plan.as_ref().and_then(|p| vd.plan_modes(p));
+            match vd.complete_pending_swap(may_replace, wanted.as_ref().map(|m| &m[..])) {
+                Some(Ok(crate::virtual_display::SwapOutcome::Swapped)) => swapped = true,
+                Some(Ok(crate::virtual_display::SwapOutcome::Stale)) => {
+                    self.applied_plan = None;
+                }
                 Some(Err(e)) => {
                     tracing::warn!(error = ?e, "background display host failed — staying on the current display");
+                    self.applied_plan = None;
                 }
                 None => {}
             }
@@ -784,19 +816,15 @@ impl CaptureDisplay {
             || self.captured_primary.is_some()
             || self.shielded_primary.is_some();
         if let (true, Some(gfx)) = (can_defer, self.gfx.clone()) {
-            let (w, h) = (width, height);
-            vd.set_swap_notifier(std::sync::Arc::new(move || gfx.request_display_swap(w, h)));
+            // The size is read when the replacement is ready, not now: by then
+            // the session may have been resized, and a reactivation at a stale
+            // size would resize it back.
+            let size = self.desktop_size.clone();
+            vd.set_swap_notifier(std::sync::Arc::new(move || {
+                let (w, h) = size.get();
+                gfx.request_display_swap(w, h);
+            }));
         }
-        let primary_plan = monitor_plans
-            .filter(|_| crate::multimon::current().is_some())
-            .map(|plans| plans[0].plan.clone());
-        let plan = primary_plan.or_else(|| self.client_advert.as_ref().map(|advert| {
-            crate::negotiator::display::plan_display(crate::negotiator::display::ClientMonitor {
-                width_px: u32::from(width),
-                height_px: u32::from(height),
-                desktop_scale_pct: advert.scale_pct.load(Ordering::Relaxed),
-            })
-        }));
         let result = match plan.as_ref() {
             // The background host was built at the wanted mode (or its 1×
             // fallback), so there is nothing to re-mode; the steps below
@@ -830,6 +858,7 @@ impl CaptureDisplay {
         if result.is_ok() && !vd.swap_pending() {
             self.applied_plan = plan;
         }
+        vd.release_discarded();
         match result {
             Ok(()) => {
                 self.screen_size_pts = vd.size_pts();

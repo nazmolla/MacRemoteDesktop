@@ -28,6 +28,60 @@ pub struct AppliedMode {
     pub fell_back_to_one_x: bool,
 }
 
+/// What happened to a background replacement display when a session asked
+/// for it (see `VirtualDisplay::complete_pending_swap`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SwapOutcome {
+    /// The replacement is now the session's display.
+    Swapped,
+    /// It was built for a mode the session no longer wants (a client
+    /// reconnected at another size while it was being built); it was
+    /// discarded and the current display stays.
+    Stale,
+}
+
+/// The mode a hosted display is asked for under `plan`, as
+/// `(pixels_w, pixels_h, scale)`: the Retina twin when `retina`, else 1× at
+/// the client's pixel size.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn hosted_target(
+    plan: &crate::negotiator::display::DisplayPlan,
+    retina: bool,
+) -> (u32, u32, u32) {
+    if retina {
+        (plan.points_w * 2, plan.points_h * 2, 2)
+    } else {
+        (plan.capture_w, plan.capture_h, 1)
+    }
+}
+
+/// Whether a background build made for `built_for` may become the display of
+/// a session whose plan accepts any of `wanted` (its target and its 1×
+/// fallback). With no target known (no negotiated plan) the build is taken as
+/// before.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn swap_still_wanted(built_for: (u32, u32, u32), wanted: Option<&[(u32, u32, u32)]>) -> bool {
+    wanted.is_none_or(|w| w.contains(&built_for))
+}
+
+/// The modes that satisfy `plan` on a hosted display: the target and its 1×
+/// fallback (the same when the target is 1×).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn acceptable_modes(
+    plan: &crate::negotiator::display::DisplayPlan,
+    retina: bool,
+) -> [(u32, u32, u32); 2] {
+    [hosted_target(plan, retina), hosted_target(plan, false)]
+}
+
+/// Whether a display's current mode, `(points_w, points_h, pixels_w,
+/// pixels_h)`, already is `want` = `(pixels_w, pixels_h, scale)`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn mode_matches(current: (u32, u32, u32, u32), want: (u32, u32, u32)) -> bool {
+    let (pw, ph, scale) = want;
+    scale != 0 && current == (pw / scale, ph / scale, pw, ph)
+}
+
 /// The display the session is on, shared by everything that addresses it
 /// (capture, input, audio, overlays). Fixed for a connection's lifetime; a
 /// replaced virtual display publishes its new id here between connections.
@@ -74,6 +128,7 @@ pub use stub::{
 mod macos {
     use std::time::Duration;
 
+    use crate::sync_ext::LockExt;
     use anyhow::{anyhow, Context, Result};
     use core_graphics::display::{
         CGConfigureOption, CGDirectDisplayID, CGDisplay, CGDisplayCapture, CGDisplayRelease,
@@ -233,13 +288,22 @@ mod macos {
         let started = std::time::Instant::now();
         let mut proc = HostProcess::spawn(crate::brand::NAME)?;
         let reply = proc.command(&format!("create {serial} {pixels_w} {pixels_h} {scale}"))?;
+        let took = started.elapsed();
         tracing::info!(
-            took_ms = started.elapsed().as_millis() as u64,
+            took_ms = took.as_millis() as u64,
             pixels_w,
             pixels_h,
             scale,
             "display host create finished"
         );
+        if super::host::created_under_stress(started, took) {
+            tracing::warn!(
+                took_ms = took.as_millis() as u64,
+                "display host was created right after a previous host was killed mid-removal; \
+                 it will be replaced if it cannot reach a mode"
+            );
+            proc.mark_suspect();
+        }
         Ok((proc, reply))
     }
 
@@ -268,15 +332,28 @@ mod macos {
         /// is served from the current display (see `begin_deferred_swap`).
         pending_swap: Option<PendingSwap>,
         /// Called from the background thread once the replacement is ready
-        /// (or failed), so the capture loop reactivates and swaps.
-        swap_notifier: Option<std::sync::Arc<dyn Fn() + Send + Sync>>,
+        /// (or failed), so the capture loop reactivates and swaps. Read when
+        /// the build finishes, not when it starts, so it reaches whichever
+        /// connection is live by then.
+        swap_notifier: SwapNotifierSlot,
         /// The 1x mode to settle for if the wanted Retina mode is not published.
         deferred_fallback: Option<(u32, u32, u32)>,
+        /// Background builds that were no longer wanted, removed off the
+        /// session's path by [`Self::release_discarded`].
+        discarded: Vec<HostProcess>,
     }
+
+    type SwapNotifierSlot =
+        std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>>>>;
 
     struct PendingSwap {
         rx: std::sync::mpsc::Receiver<Result<(HostProcess, HostMode)>>,
         serial: u32,
+        /// The mode it is being built for, `(pixels_w, pixels_h, scale)`.
+        want: (u32, u32, u32),
+        /// A new connection is waiting for this build itself, so the
+        /// background thread need not ask for a reactivation.
+        claimed: std::sync::Arc<std::sync::atomic::AtomicBool>,
     }
 
     impl VirtualDisplay {
@@ -332,8 +409,9 @@ mod macos {
                 size_pts: (bounds.size.width, bounds.size.height),
                 extras: Vec::new(),
                 pending_swap: None,
-                swap_notifier: None,
+                swap_notifier: SwapNotifierSlot::default(),
                 deferred_fallback: None,
+                discarded: Vec::new(),
             })
         }
 
@@ -354,8 +432,9 @@ mod macos {
                 size_pts: (0.0, 0.0),
                 extras: Vec::new(),
                 pending_swap: None,
-                swap_notifier: None,
+                swap_notifier: SwapNotifierSlot::default(),
                 deferred_fallback: None,
+                discarded: Vec::new(),
             };
             vd.refresh_bounds();
             Ok(vd)
@@ -363,7 +442,11 @@ mod macos {
 
         /// Install the callback the background build calls when it finishes.
         pub fn set_swap_notifier(&mut self, notifier: std::sync::Arc<dyn Fn() + Send + Sync>) {
-            self.swap_notifier = Some(notifier);
+            *self.swap_notifier.lock_or_recover() = Some(notifier);
+        }
+
+        fn has_swap_notifier(&self) -> bool {
+            self.swap_notifier.lock_or_recover().is_some()
         }
 
         /// A replacement host is being built; the session is on the old display.
@@ -371,26 +454,67 @@ mod macos {
             self.pending_swap.is_some()
         }
 
+        /// The modes that satisfy `plan` on this display (its target and the
+        /// 1× fallback), or `None` for an in-process display (never swapped).
+        pub fn plan_modes(
+            &self,
+            plan: &crate::negotiator::display::DisplayPlan,
+        ) -> Option<[(u32, u32, u32); 2]> {
+            matches!(self._handle, Backend::Host { .. }).then(|| {
+                super::acceptable_modes(plan, plan.hidpi && crate::tunables::truthy("MACRDP_RETINA_VD"))
+            })
+        }
+
+        /// Whether the display is already in `want` = `(pixels_w, pixels_h,
+        /// scale)`, as WindowServer reports it.
+        pub fn is_in_mode(&self, want: (u32, u32, u32)) -> bool {
+            private_api::current_mode(self.display_id).is_some_and(|cur| super::mode_matches(cur, want))
+        }
+
+        /// Remove discarded background displays off the session's path.
+        pub fn release_discarded(&mut self) {
+            for proc in self.discarded.drain(..) {
+                std::thread::spawn(move || drop(proc));
+            }
+        }
+
         /// Serve the session from the current display and build the replacement
         /// in the background. Returns the mode currently in effect, or `None`
         /// when deferral is not possible (the caller then replaces in place).
         fn begin_deferred_swap(&mut self, want: (u32, u32, u32)) -> Option<HostMode> {
-            let notifier = self.swap_notifier.clone()?;
-            if crate::tunables::var("MACRDP_DEFERRED_SWAP").is_ok_and(|v| v.trim() == "0")
-                || self.pending_swap.is_some()
-                || !self.extras.is_empty()
-            {
-                return None;
+            let refuse = |why: &str| {
+                tracing::info!(why, "deferred display swap not possible");
+                None
+            };
+            if !self.has_swap_notifier() {
+                return refuse("no H.264 session to notify");
+            }
+            let notifier = self.swap_notifier.clone();
+            if crate::tunables::var("MACRDP_DEFERRED_SWAP").is_ok_and(|v| v.trim() == "0") {
+                return refuse("disabled by MACRDP_DEFERRED_SWAP=0");
+            }
+            if self.pending_swap.is_some() {
+                return refuse("a replacement is already being built");
+            }
+            if !self.extras.is_empty() {
+                return refuse("multi-monitor session");
             }
             let Backend::Host { proc, serial } = &self._handle else {
-                return None;
+                return refuse("in-process display");
             };
-            proc.as_ref()?;
-            let (points_w, points_h, pixels_w, pixels_h) = private_api::current_mode(self.display_id)?;
+            if proc.is_none() {
+                return refuse("no running display host");
+            }
+            let Some((points_w, points_h, pixels_w, pixels_h)) = private_api::current_mode(self.display_id)
+            else {
+                return refuse("current mode of the display is unreadable");
+            };
             // A different identity from the live display, so both can exist.
             let new_serial = *serial ^ 1;
             let fallback = self.deferred_fallback;
             let (tx, rx) = std::sync::mpsc::channel();
+            let claimed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let thread_claimed = claimed.clone();
             std::thread::spawn(move || {
                 let started = std::time::Instant::now();
                 let built = (|| -> Result<(HostProcess, HostMode)> {
@@ -419,9 +543,21 @@ mod macos {
                     "background display host finished"
                 );
                 let _ = tx.send(built);
-                notifier();
+                // A new connection waiting on this build swaps it itself; a
+                // reactivation would only re-run that connection's setup.
+                if !thread_claimed.load(std::sync::atomic::Ordering::Acquire) {
+                    let current = notifier.lock_or_recover().clone();
+                    if let Some(notify) = current {
+                        notify();
+                    }
+                }
             });
-            self.pending_swap = Some(PendingSwap { rx, serial: new_serial });
+            self.pending_swap = Some(PendingSwap {
+                rx,
+                serial: new_serial,
+                want,
+                claimed,
+            });
             tracing::info!(
                 points_w,
                 points_h,
@@ -442,8 +578,20 @@ mod macos {
         /// Adopt the background replacement. With `block`, wait for it (a new
         /// connection must not race it). `None` = nothing pending or not
         /// ready yet; `Some(Err)` = it failed (the old display stays).
-        pub fn complete_pending_swap(&mut self, block: bool) -> Option<Result<()>> {
+        ///
+        /// `wanted` is the mode the live session needs now. A build made for
+        /// another mode (the client reconnected at a different size while it
+        /// was being built) is discarded rather than adopted, so the session
+        /// is never served from a display sized for a previous connection.
+        pub fn complete_pending_swap(
+            &mut self,
+            block: bool,
+            wanted: Option<&[(u32, u32, u32)]>,
+        ) -> Option<Result<super::SwapOutcome>> {
             let pending = self.pending_swap.take()?;
+            if block {
+                pending.claimed.store(true, std::sync::atomic::Ordering::Release);
+            }
             let received = if block {
                 // Bounded: a hung helper must not hold a new connection forever.
                 pending
@@ -467,6 +615,15 @@ mod macos {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
+            if !super::swap_still_wanted(pending.want, wanted) {
+                tracing::info!(
+                    built_for = ?pending.want,
+                    wanted = ?wanted,
+                    "discarding a background display built for a previous session size"
+                );
+                self.discarded.push(new_proc);
+                return Some(Ok(super::SwapOutcome::Stale));
+            }
             let Backend::Host { proc, serial } = &mut self._handle else {
                 return Some(Err(anyhow!("only a hosted display can be swapped")));
             };
@@ -488,7 +645,7 @@ mod macos {
                 pixels_h = mode.pixels_h,
                 "swapped to the background display host"
             );
-            Some(Ok(()))
+            Some(Ok(super::SwapOutcome::Swapped))
         }
 
         /// Swap the helper for a fresh one at the wanted mode. The display id
@@ -624,12 +781,8 @@ mod macos {
             retina: bool,
             may_replace: bool,
         ) -> Result<super::AppliedMode> {
-            let one_x = (plan.capture_w, plan.capture_h, 1);
-            let want = if retina {
-                (plan.points_w * 2, plan.points_h * 2, 2)
-            } else {
-                one_x
-            };
+            let one_x = super::hosted_target(plan, false);
+            let want = super::hosted_target(plan, retina);
             self.deferred_fallback = retina.then_some(one_x);
             let (mode, fell_back) = match self.host_mode(want, may_replace) {
                 Ok(m) => (m, false),
@@ -660,13 +813,34 @@ mod macos {
         /// and `may_replace`, start a fresh host at that mode.
         fn host_mode(&mut self, want: (u32, u32, u32), may_replace: bool) -> Result<HostMode> {
             let (pw, ph, scale) = want;
+            let display_id = self.display_id;
             let Backend::Host { proc, .. } = &mut self._handle else {
                 return Err(anyhow!("not a hosted display"));
             };
+            // Already in that mode (e.g. a reconnect at the same size): answer
+            // from what WindowServer reports. Asking a pinned host would get
+            // "needs-replace" and rebuild a display that is already right.
+            if proc.as_ref().is_some_and(|p| !p.is_broken()) {
+                if let Some(cur) = private_api::current_mode(display_id) {
+                    if super::mode_matches(cur, want) {
+                        self.refresh_bounds();
+                        return Ok(HostMode {
+                            display_id,
+                            points_w: cur.0,
+                            points_h: cur.1,
+                            pixels_w: cur.2,
+                            pixels_h: cur.3,
+                        });
+                    }
+                }
+            }
             // A healthy, unpinned host that answers "not published" has no
             // better mode to offer a fresh host either (measured: the same
             // size missed again on a replacement), so skip the replace and
-            // let the caller's 1x fallback re-mode this host in place.
+            // let the caller's 1x fallback re-mode this host in place. A host
+            // created while WindowServer was struggling (see
+            // `HostProcess::is_suspect`) is the exception: on 2026-12-01 such a
+            // host never published a Retina mode again, while a fresh one did.
             let mut replace_allowed = may_replace;
             let mut defer_candidate = false;
             let attempt = match proc.as_mut().filter(|p| !p.is_broken()) {
@@ -680,7 +854,18 @@ mod macos {
                         }
                         Ok(HostReply::Err(e)) => {
                             if e.contains("not published") {
-                                replace_allowed = false;
+                                if may_replace && p.is_suspect() && super::host::take_suspect_replace_slot() {
+                                    tracing::warn!(
+                                        pw,
+                                        ph,
+                                        scale,
+                                        "display host was created while WindowServer was struggling \
+                                         and cannot reach this mode — replacing it"
+                                    );
+                                    defer_candidate = true;
+                                } else {
+                                    replace_allowed = false;
+                                }
                             }
                             Err(anyhow!("display host: {e}"))
                         }
@@ -700,7 +885,7 @@ mod macos {
                     self.refresh_bounds();
                     Ok(m)
                 }
-                Err(_) if replace_allowed && defer_candidate && self.swap_notifier.is_some() => {
+                Err(_) if replace_allowed && defer_candidate && self.has_swap_notifier() => {
                     match self.begin_deferred_swap(want) {
                         Some(m) => Ok(m),
                         None => {
@@ -2323,8 +2508,22 @@ mod stub {
         pub fn swap_pending(&self) -> bool {
             false
         }
-        pub fn complete_pending_swap(&mut self, _block: bool) -> Option<Result<()>> {
+        pub fn complete_pending_swap(
+            &mut self,
+            _block: bool,
+            _wanted: Option<&[(u32, u32, u32)]>,
+        ) -> Option<Result<super::SwapOutcome>> {
             None
+        }
+        pub fn plan_modes(
+            &self,
+            _plan: &crate::negotiator::display::DisplayPlan,
+        ) -> Option<[(u32, u32, u32); 2]> {
+            None
+        }
+        pub fn release_discarded(&mut self) {}
+        pub fn is_in_mode(&self, _want: (u32, u32, u32)) -> bool {
+            false
         }
         pub fn set_extra_monitors(&mut self, _m: &[(i32, i32, u32, u32)]) -> Result<Vec<u32>> {
             Err(anyhow!("virtual display is macOS-only"))
@@ -2564,5 +2763,59 @@ mod monitor_tests {
         }
         vd.set_extra_monitors(&[]).expect("remove extras");
         println!("MONITOR-TEST-OK");
+    }
+}
+
+#[cfg(test)]
+mod swap_tests {
+    use super::{acceptable_modes, hosted_target, mode_matches, swap_still_wanted};
+    use crate::negotiator::display::{plan_display, ClientMonitor};
+
+    fn plan(w: u32, h: u32, scale: u32) -> crate::negotiator::display::DisplayPlan {
+        plan_display(ClientMonitor {
+            width_px: w,
+            height_px: h,
+            desktop_scale_pct: scale,
+        })
+    }
+
+    #[test]
+    fn hosted_target_retina_and_one_x() {
+        let p = plan(3436, 2670, 200);
+        assert_eq!(hosted_target(&p, true), (3436, 2670, 2));
+        assert_eq!(hosted_target(&p, false), (3436, 2670, 1));
+    }
+
+    #[test]
+    fn a_build_for_the_laptop_is_not_used_for_the_big_screen() {
+        // 2026-12-01 17:45: built for a 1194×868 connection, finished while a
+        // 3436×2670 connection was waiting.
+        let laptop = hosted_target(&plan(1194, 868, 200), true);
+        let laptop_1x = hosted_target(&plan(1194, 868, 200), false);
+        let big = acceptable_modes(&plan(3436, 2670, 200), true);
+        assert!(!swap_still_wanted(laptop, Some(&big)));
+        assert!(!swap_still_wanted(laptop_1x, Some(&big)));
+        assert!(swap_still_wanted(big[0], Some(&big)));
+    }
+
+    #[test]
+    fn a_build_that_settled_for_1x_still_serves_its_plan() {
+        let p = plan(3436, 2670, 200);
+        let modes = acceptable_modes(&p, true);
+        assert!(swap_still_wanted(hosted_target(&p, false), Some(&modes)));
+    }
+
+    #[test]
+    fn with_no_plan_a_build_is_taken() {
+        assert!(swap_still_wanted((1194, 868, 2), None));
+    }
+
+    #[test]
+    fn mode_matches_checks_points_and_pixels() {
+        assert!(mode_matches((1718, 1335, 3436, 2670), (3436, 2670, 2)));
+        assert!(!mode_matches((3436, 2670, 3436, 2670), (3436, 2670, 2)));
+        assert!(mode_matches((1194, 868, 1194, 868), (1194, 868, 1)));
+        assert!(!mode_matches((1194, 868, 1194, 868), (3436, 2670, 1)));
+        assert!(!mode_matches((0, 0, 0, 0), (0, 0, 0)));
     }
 }
