@@ -481,6 +481,11 @@ mod macos {
         /// new display, which forced a slow replace-first), so this is the
         /// fallback when WindowServer won't answer.
         last_mode: Option<HostMode>,
+        /// One deferred swap may start on a reactivation: set when a build was
+        /// discarded as stale, so the session it left on the wrong display
+        /// still gets its own. Never set otherwise, so a failed build or a live
+        /// window resize can't start a chain of replacements.
+        defer_on_reactivation: bool,
     }
 
     type SwapNotifierSlot =
@@ -559,6 +564,7 @@ mod macos {
                 deferred_fallback: None,
                 discarded: Vec::new(),
                 last_mode: None,
+                defer_on_reactivation: false,
             })
         }
 
@@ -582,6 +588,7 @@ mod macos {
                 deferred_fallback: None,
                 discarded: Vec::new(),
                 last_mode: None,
+                defer_on_reactivation: false,
             };
             vd.last_mode = Some(first_mode);
             vd.refresh_bounds();
@@ -728,6 +735,9 @@ mod macos {
                         other => return Err(anyhow!("background 1× fallback: {other:?}")),
                     }
                     drop(proc);
+                    if thread_discard.load(std::sync::atomic::Ordering::SeqCst) {
+                        return Err(anyhow!(super::DISCARDED_SWAP_ERR));
+                    }
                     let fresh_serial = super::next_display_serial();
                     tracing::info!(
                         fw,
@@ -742,7 +752,7 @@ mod macos {
                 tracing::info!(
                     took_ms = started.elapsed().as_millis() as u64,
                     ok = built.is_ok(),
-                    serial = new_serial,
+                    serial = built.as_ref().map_or(new_serial, |b| b.2),
                     "background display host finished"
                 );
                 if thread_discard.load(std::sync::atomic::Ordering::SeqCst) {
@@ -895,6 +905,7 @@ mod macos {
                 // started before then must already wait for this display.
                 new_proc.mark_retiring();
                 self.discarded.push(new_proc);
+                self.defer_on_reactivation = true;
                 return Some(Ok(super::SwapOutcome::Stale));
             }
             let Backend::Host { proc, serial } = &mut self._handle else {
@@ -1167,11 +1178,15 @@ mod macos {
                     Ok(m)
                 }
                 // A deferred swap never touches the display the session is on
-                // until a reactivation adopts the replacement, so it is safe on a
-                // reactivation too (e.g. after a timed-out wait or a discarded
-                // build left a pinned display at the wrong size). Replace-first
-                // still needs a fresh connection.
-                Err(e) if defer_candidate && self.has_swap_notifier() => {
+                // until a reactivation adopts the replacement. On a reactivation
+                // it is allowed once, after a stale build was discarded (see
+                // `defer_on_reactivation`). Replace-first needs a fresh connection.
+                Err(e)
+                    if defer_candidate
+                        && self.has_swap_notifier()
+                        && (replace_allowed || self.defer_on_reactivation) =>
+                {
+                    self.defer_on_reactivation = false;
                     match self.begin_deferred_swap(want) {
                         Some(m) => Ok(m),
                         None if replace_allowed => {

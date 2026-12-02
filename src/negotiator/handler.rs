@@ -9,6 +9,8 @@ use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
 /// `mine`, or any pending turn when `mine` is `None`.
 fn take_pending(slot: &AtomicU64, mine: Option<u64>) -> bool {
     match mine {
+        // 0 is the "nothing pending" sentinel, never a connection's turn.
+        Some(0) => false,
         Some(seq) => slot
             .compare_exchange(seq, 0, Ordering::AcqRel, Ordering::Acquire)
             .is_ok(),
@@ -224,6 +226,7 @@ mod tests {
         assert!(take_pending(&slot, Some(7)));
         assert!(!take_pending(&slot, Some(7)), "only once");
         slot.store(9, Ordering::Release);
+        assert!(!take_pending(&slot, Some(0)), "0 is the sentinel, never a turn");
         assert!(take_pending(&slot, None), "no sequence known: take any pending turn");
     }
 

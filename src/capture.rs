@@ -954,9 +954,10 @@ impl DisplaySyncBundle {
                     return (width, height);
                 }
                 vd.discard_pending_swap_on_finish();
-            } else if pending_matches {
-                // An earlier connection marked this build unwanted, but this one
-                // wants it (A -> B -> A flap): keep it.
+            } else {
+                // An earlier connection may have marked this build unwanted, but
+                // this sync no longer qualifies for that: keep it so its finish
+                // still wakes the session (it is judged stale or adopted then).
                 vd.keep_pending_swap();
             }
             let outcome =
@@ -980,6 +981,12 @@ impl DisplaySyncBundle {
                         return (width, height);
                     }
                     *applied_plan = None;
+                    // Really stay: re-applying the plan here would start the same
+                    // failing build again, and again on every wake-up. The next
+                    // connection re-plans.
+                    if !may_replace {
+                        return (width, height);
+                    }
                 }
                 None => {}
             }
