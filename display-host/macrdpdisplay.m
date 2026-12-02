@@ -310,9 +310,11 @@ static NSString *create(unsigned serial, unsigned pw, unsigned ph, unsigned scal
   d.greenPrimary = CGPointMake(0.30, 0.60);
   d.bluePrimary = CGPointMake(0.15, 0.06);
   d.whitePoint = CGPointMake(0.3127, 0.3290);
-  // Ensure any prior helper's removal (especially a pinned helper that exited to
-  // release its AppOnly override) has finished settling before creating a new display.
-  settle();
+  // Do NOT settle() (or read any display mode) before creating the display: querying
+  // modes first leaves this process unable to see its own display's modes, so Retina
+  // could never be verified ("not published" while the display was at 2x; found in the
+  // VM 2026-12-02). Viga waits for retiring displays to go offline before it starts a
+  // helper (wait_for_retiring_displays), which is what keeps creates from overlapping.
   // A replaced host's display leaves asynchronously; the same identity is rejected until then.
   int waited = 0;
   CFAbsoluteTime leaveDeadline = CFAbsoluteTimeGetCurrent() + 5.0;
@@ -360,16 +362,15 @@ static void destroy(void) {
 }
 
 int main(int argc, char **argv) {
-  // If Viga dies mid-reply, finish the command and still remove the display under the lock.
-  signal(SIGPIPE, SIG_IGN);
-  if (argc > 1) {
-    @autoreleasepool {
-      gName = @(argv[1]);
-    }
-  }
-  char line[256];
-  while (fgets(line, sizeof line, stdin)) {
-    @autoreleasepool {
+  // One pool for the whole process, as before 2026-12-02: draining a pool per
+  // command released objects CGVirtualDisplay still relied on, and fresh hosts
+  // stopped publishing Retina modes (1718x1335@2x missed on a brand-new serial).
+  @autoreleasepool {
+    // If Viga dies mid-reply, finish the command and still remove the display under the lock.
+    signal(SIGPIPE, SIG_IGN);
+    if (argc > 1) gName = @(argv[1]);
+    char line[256];
+    while (fgets(line, sizeof line, stdin)) {
       unsigned a, b, c, d;
       if (sscanf(line, "create %u %u %u %u", &a, &b, &c, &d) == 4)
         reply(locked(^{ return create(a, b, c, d); }));
@@ -380,7 +381,7 @@ int main(int argc, char **argv) {
       else
         reply(@"err unknown command");
     }
+    destroy();
   }
-  destroy();
   return 0;
 }
