@@ -48,10 +48,11 @@ static int gLockFd = -1;
 // Set once a mode was selected explicitly; that freezes the mode list, so later re-modes
 // must go through a fresh host.
 static int gPinned;
-// Last scale committed successfully (0 = unknown, 1 = 1x, 2 = 2x). Needed because the
-// creator process often sees CGDisplayCopyDisplayMode == NULL and CGDisplayPixelsWide/High
-// report points on Retina modes.
-static unsigned gCurScale;
+// Last hiDPI argument passed to registerMode() (-1 = nothing registered yet, 0 = 1x,
+// 1 = HiDPI), or 1 when an explicit Retina mode is selected. Needed because the creator
+// process often sees CGDisplayCopyDisplayMode == NULL and CGDisplayPixelsWide/High report
+// points on Retina modes.
+static int gLastHiDPI = -1;
 
 static void reply(NSString *s) {
   printf("%s\n", s.UTF8String);
@@ -75,8 +76,19 @@ static BOOL currentIs(CGDirectDisplayID did, unsigned ptw, unsigned pw, unsigned
 // The process that creates a display can be left with an empty mode cache for it
 // (CGDisplayCopyDisplayMode returns NULL while other processes see the mode). When
 // WindowServer does return a mode, verify backing pixels directly; otherwise fall back
-// to bounds/pixels, which report points on Retina, so refuse to match 1x while we know
-// the display is at 2x.
+// to bounds/pixels, which report points on Retina, so only accept that fallback when
+// the only registered mode is 1x (gLastHiDPI == 0).
+static BOOL readableOneXIs(CGDirectDisplayID did, unsigned pw, unsigned ph, unsigned cur[4]) {
+  CGDisplayModeRef m = CGDisplayCopyDisplayMode(did);
+  if (!m) return NO;
+  cur[0] = (unsigned)CGDisplayModeGetWidth(m);
+  cur[1] = (unsigned)CGDisplayModeGetHeight(m);
+  cur[2] = (unsigned)CGDisplayModeGetPixelWidth(m);
+  cur[3] = (unsigned)CGDisplayModeGetPixelHeight(m);
+  CGDisplayModeRelease(m);
+  return cur[0] == pw && cur[1] == ph && cur[2] == pw && cur[3] == ph;
+}
+
 static BOOL oneXIs(CGDirectDisplayID did, unsigned pw, unsigned ph, unsigned cur[4]) {
   CGDisplayModeRef m = CGDisplayCopyDisplayMode(did);
   if (m) {
@@ -92,7 +104,7 @@ static BOOL oneXIs(CGDirectDisplayID did, unsigned pw, unsigned ph, unsigned cur
   cur[1] = (unsigned)b.size.height;
   cur[2] = (unsigned)CGDisplayPixelsWide(did);
   cur[3] = (unsigned)CGDisplayPixelsHigh(did);
-  if (gCurScale == 2) return NO;
+  if (gLastHiDPI != 0) return NO;
   return cur[0] == pw && cur[1] == ph && cur[2] == pw && cur[3] == ph;
 }
 
@@ -105,8 +117,7 @@ static BOOL waitOneX(CGDirectDisplayID did, unsigned pw, unsigned ph, double sec
   return oneXIs(did, pw, ph, cur);
 }
 
-static NSString *okReply(CGDirectDisplayID did, const unsigned cur[4], unsigned scale) {
-  gCurScale = scale;
+static NSString *okReply(CGDirectDisplayID did, const unsigned cur[4]) {
   return [NSString stringWithFormat:@"ok %u %u %u %u %u", did, cur[0], cur[1], cur[2], cur[3]];
 }
 
@@ -123,6 +134,7 @@ static CGDisplayModeRef findMode(CGDirectDisplayID did, unsigned ptw, unsigned p
 }
 
 static BOOL registerMode(unsigned ptw, unsigned pth, int hidpi) {
+  gLastHiDPI = hidpi ? 1 : 0;
   CGVirtualDisplaySettings *s = [[CGVirtualDisplaySettings alloc] init];
   s.hiDPI = hidpi ? 1 : 0;
   s.modes = @[ [[CGVirtualDisplayMode alloc] initWithWidth:ptw height:pth refreshRate:60] ];
@@ -153,30 +165,34 @@ static NSString *commit(unsigned pw, unsigned ph, unsigned scale) {
   // A pinned host can't change mode, but asking for the mode it is already in is
   // not a change: answer it, or a same-size reconnect would rebuild the display.
   if (gPinned) {
-    if (scale == 1 ? oneXIs(did, pw, ph, cur) : currentIs(did, ptw, pw, cur))
-      return okReply(did, cur, scale);
+    if (scale == 1 ? readableOneXIs(did, pw, ph, cur) : currentIs(did, ptw, pw, cur))
+      return okReply(did, cur);
     return @"err needs-replace";
   }
 
   if (scale == 1) {
-    if (oneXIs(did, pw, ph, cur)) return okReply(did, cur, 1);
-    if (gCurScale == 2) {
-      // Leaving a Retina mode. When this process can't read its own mode, the only proof
-      // the 1x registration took effect is the point size changing, so a 1x request at
-      // the current Retina point size is unverifiable: let a fresh host do it.
+    if (oneXIs(did, pw, ph, cur)) return okReply(did, cur);
+    if (gLastHiDPI == 1) {
+      // Possibly Retina. When this process can't read its own mode, a 1x registration at
+      // the same point size cannot be verified from CGDisplayBounds/Pixels: let a fresh
+      // host handle it.
       CGRect before = CGDisplayBounds(did);
       CGDisplayModeRef readable = CGDisplayCopyDisplayMode(did);
       if (readable) CGDisplayModeRelease(readable);
-      if ((unsigned)before.size.width == pw && (unsigned)before.size.height == ph && !readable)
+      if (!readable && (unsigned)before.size.width == pw && (unsigned)before.size.height == ph)
         return @"err needs-replace";
-      // A single-mode hiDPI=0 registration can only become current at 1x, so once the
-      // point size changes to pw x ph, bounds/pixels are trustworthy again.
-      gCurScale = 0;
     }
+    // If the switch fails the display may still be at Retina: keep treating it as
+    // possibly Retina so a later 1x request at its point size can't falsely match.
+    int prevHiDPI = gLastHiDPI;
     for (int attempt = 0; attempt < 2; attempt++) {
-      if (!registerMode(ptw, pth, 0)) return @"err applySettings rejected";
-      if (waitOneX(did, pw, ph, 3.0, cur)) return okReply(did, cur, 1);
+      if (!registerMode(ptw, pth, 0)) {
+        if (prevHiDPI == 1) gLastHiDPI = 1;
+        return @"err applySettings rejected";
+      }
+      if (waitOneX(did, pw, ph, 3.0, cur)) return okReply(did, cur);
     }
+    if (prevHiDPI == 1) gLastHiDPI = 1;
     CGDirectDisplayID ids[32];
     uint32_t n = 0;
     CGGetOnlineDisplayList(32, ids, &n);
@@ -188,9 +204,9 @@ static NSString *commit(unsigned pw, unsigned ph, unsigned scale) {
                                       b.size.width, b.size.height, n];
   }
 
-  if (currentIs(did, ptw, pw, cur)) return okReply(did, cur, 2);
+  if (currentIs(did, ptw, pw, cur)) return okReply(did, cur);
   if (!registerMode(ptw, pth, 1)) return @"err applySettings rejected";
-  if (waitCurrent(did, ptw, pw, 2.0, cur)) return okReply(did, cur, 2);
+  if (waitCurrent(did, ptw, pw, 2.0, cur)) return okReply(did, cur);
   CGDisplayModeRef want = NULL;
   for (int i = 0; i < 100 && !want; i++) {
     want = findMode(did, ptw, pth, pw);
@@ -206,8 +222,9 @@ static NSString *commit(unsigned pw, unsigned ph, unsigned scale) {
   }
   CGDisplayModeRelease(want);
   gPinned = 1;
+  gLastHiDPI = 1;
   if (e != kCGErrorSuccess) return @"err needs-replace";
-  if (waitCurrent(did, ptw, pw, 3.0, cur)) return okReply(did, cur, 2);
+  if (waitCurrent(did, ptw, pw, 3.0, cur)) return okReply(did, cur);
   return @"err needs-replace";
 }
 
@@ -324,7 +341,7 @@ static void destroy(void) {
   @autoreleasepool {
     gDisplay = nil;
   }
-  gCurScale = 0;
+  gLastHiDPI = -1;
   // A pinned helper holds a kCGConfigureForAppOnly explicit mode configuration,
   // which only reverts when the CGS connection closes on process exit. Skip the
   // leave/settle waits and exit promptly so process exit releases both the CGS

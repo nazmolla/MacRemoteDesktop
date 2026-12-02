@@ -534,6 +534,7 @@ pub(crate) async fn run() -> Result<()> {
         },
         client_advert: Some(client_advert.clone()),
         applied_plan: Arc::new(std::sync::Mutex::new(None)),
+        sync_gen: Arc::new(std::sync::atomic::AtomicU64::new(0)),
         resync: resync.clone(),
         #[cfg(target_os = "macos")]
         extra_capture: Vec::new(),

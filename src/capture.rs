@@ -453,6 +453,11 @@ pub struct CaptureDisplay {
     /// mutex so the blocking sync task updates it even if `updates()` is
     /// cancelled mid-await by a newer connection.
     pub applied_plan: Arc<std::sync::Mutex<Option<crate::negotiator::display::DisplayPlan>>>,
+    /// Monotonic generation bumped before spawning each `DisplaySyncBundle` in
+    /// `updates()`. An evicted connection's blocking sync task checks this on
+    /// lock entry and before every shared write or display change so it cannot
+    /// clobber a newer connection.
+    pub sync_gen: Arc<AtomicU64>,
     /// Capture tasks for a multi-monitor session's extra displays.
     #[cfg(target_os = "macos")]
     pub extra_capture: Vec<tokio::task::JoinHandle<()>>,
@@ -665,6 +670,7 @@ impl RdpServerDisplay for CaptureDisplay {
         // stale ones during a 12-40 s helper create/re-mode.
         let (width, height, interim, vd_backing_px) = if let Some(vd) = self.virtual_display.clone()
         {
+            let my_gen = self.sync_gen.fetch_add(1, Ordering::SeqCst) + 1;
             let bundle = DisplaySyncBundle {
                 desktop_size: self.desktop_size.clone(),
                 virtual_display: vd,
@@ -677,6 +683,9 @@ impl RdpServerDisplay for CaptureDisplay {
                 shielded_primary: self.shielded_primary.clone(),
                 #[cfg(target_os = "macos")]
                 gfx: self.gfx.clone(),
+                sync_gen: self.sync_gen.clone(),
+                my_gen,
+                my_conn_seq: self.client_advert.as_ref().map(|a| a.connection_seq()),
             };
             let out = tokio::task::spawn_blocking(move || bundle.sync())
                 .await
@@ -708,6 +717,12 @@ impl RdpServerDisplay for CaptureDisplay {
     }
 }
 
+/// Whether a blocking display-sync task started at generation `mine` has been
+/// superseded by a newer `updates()` call (`current != mine`).
+fn sync_superseded(mine: u64, current: u64) -> bool {
+    current != mine
+}
+
 /// Whether `complete_pending_swap` should block waiting for an in-flight
 /// background build. New connections normally wait so they don't race the
 /// build, unless the live display already satisfies the new plan and the
@@ -715,6 +730,12 @@ impl RdpServerDisplay for CaptureDisplay {
 /// and the unwanted build is discarded when it arrives.
 fn should_block_for_swap(may_replace: bool, live_satisfies: bool, pending_matches: bool) -> bool {
     may_replace && !(live_satisfies && !pending_matches)
+}
+
+/// Whether an in-flight background build is unwanted because the live display
+/// already satisfies the session plan and the pending build does not.
+fn should_discard_pending_swap(live_satisfies: bool, pending_matches: bool) -> bool {
+    live_satisfies && !pending_matches
 }
 
 /// Fallback session size when `sync_virtual_display` fails to apply a plan or
@@ -756,6 +777,11 @@ struct DisplaySyncBundle {
         Option<Arc<std::sync::Mutex<Option<crate::virtual_display::ShieldedPrimary>>>>,
     #[cfg(target_os = "macos")]
     gfx: Option<crate::h264::Gfx>,
+    sync_gen: Arc<AtomicU64>,
+    my_gen: u64,
+    /// The connection handshake this sync belongs to (see
+    /// `ClientAdvert::connection_seq`); `None` without a negotiator.
+    my_conn_seq: Option<u64>,
 }
 
 struct DisplaySyncOutput {
@@ -766,12 +792,34 @@ struct DisplaySyncOutput {
 }
 
 impl DisplaySyncBundle {
+    fn is_superseded(&self) -> bool {
+        // A newer `updates()` call, or a newer connection's handshake that has
+        // not reached `updates()` yet (it must keep its new-connection flag).
+        sync_superseded(self.my_gen, self.sync_gen.load(Ordering::SeqCst))
+            || match (self.my_conn_seq, self.client_advert.as_ref()) {
+                (Some(mine), Some(advert)) => sync_superseded(mine, advert.connection_seq()),
+                _ => false,
+            }
+    }
+
     /// Keep the virtual display's mode in sync with the session size,
     /// returning the (possibly corrected) size to serve along with post-sync
     /// display metadata read under the same `VirtualDisplay` lock.
     fn sync(self) -> DisplaySyncOutput {
-        let (width, height) = self.desktop_size.get();
         let mut vd = self.virtual_display.lock_or_recover();
+        if self.is_superseded() {
+            tracing::debug!(
+                my_gen = self.my_gen,
+                "display sync superseded before start — leaving shared state untouched"
+            );
+            return DisplaySyncOutput {
+                size: self.desktop_size.get(),
+                screen_size_pts: vd.size_pts(),
+                interim: vd.swap_pending(),
+                vd_backing_px: vd.known_mode().map(|(_, _, pw, ph)| (pw, ph)),
+            };
+        }
+        let (width, height) = self.desktop_size.get();
         let size = self.sync_locked(&mut vd, width, height);
         // Always release discarded hosts on every return path (including early returns).
         vd.release_discarded();
@@ -822,6 +870,9 @@ impl DisplaySyncBundle {
                         .collect()
                 })
                 .unwrap_or_default();
+            if self.is_superseded() {
+                return (width, height);
+            }
             let layout = match vd.set_extra_monitors(&extras) {
                 Ok(extra_ids) => monitor_plans.as_ref().and_then(|plans| {
                     let rects: Vec<(i32, i32, u16, u16)> = plans
@@ -843,6 +894,9 @@ impl DisplaySyncBundle {
                     None
                 }
             };
+            if self.is_superseded() {
+                return (width, height);
+            }
             if let Some(l) = layout.as_ref() {
                 tracing::info!(union = ?l.union, monitors = ?l.monitors, "multi-monitor layout");
             }
@@ -872,6 +926,9 @@ impl DisplaySyncBundle {
             // outcome of the same plan, not a mismatch.
             if let Some(modes) = plan.as_ref().and_then(|p| vd.plan_modes(p)) {
                 if !modes.iter().any(|&m| vd.is_in_mode(m)) {
+                    if self.is_superseded() {
+                        return (width, height);
+                    }
                     *applied_plan = None;
                 }
             }
@@ -882,35 +939,43 @@ impl DisplaySyncBundle {
         // pending build does not; a reactivation adopts it once ready.
         let mut swapped = false;
         if vd.swap_pending() {
+            if self.is_superseded() {
+                return (width, height);
+            }
             let wanted = plan.as_ref().and_then(|p| vd.plan_modes(p));
             let wanted_slice = wanted.as_ref().map(|m| &m[..]);
             let live_satisfies = wanted
                 .as_ref()
                 .is_some_and(|modes| modes.iter().any(|&m| vd.is_in_mode(m)));
-            let block = should_block_for_swap(
-                may_replace,
-                live_satisfies,
-                vd.pending_swap_matches(wanted_slice),
-            );
-            match vd.complete_pending_swap(block, wanted_slice) {
+            let pending_matches = vd.pending_swap_matches(wanted_slice);
+            let block = should_block_for_swap(may_replace, live_satisfies, pending_matches);
+            if !block && should_discard_pending_swap(live_satisfies, pending_matches) {
+                if self.is_superseded() {
+                    return (width, height);
+                }
+                vd.discard_pending_swap_on_finish();
+            }
+            let outcome = vd.complete_pending_swap(block, wanted_slice);
+            let consumed = outcome.is_some();
+            match outcome {
                 Some(Ok(crate::virtual_display::SwapOutcome::Swapped)) => swapped = true,
                 Some(Ok(crate::virtual_display::SwapOutcome::Stale)) => {
+                    if self.is_superseded() {
+                        return (width, height);
+                    }
                     *applied_plan = None;
                 }
+                Some(Ok(crate::virtual_display::SwapOutcome::Discarded)) => {}
                 Some(Err(e)) => {
                     tracing::warn!(error = ?e, "background display host failed — staying on the current display");
+                    if self.is_superseded() {
+                        return (width, height);
+                    }
                     *applied_plan = None;
                 }
                 None => {}
             }
-            if may_replace && block {
-                #[cfg(target_os = "macos")]
-                if let Some(gfx) = self.gfx.as_ref() {
-                    let _ = gfx.take_reactivate_request();
-                }
-            }
             if swapped {
-                *applied_plan = None;
                 // Audio is bound to the old display; have it rebuild its stream
                 // against the new one (video follows via this very rebuild).
                 self.resync.request();
@@ -926,6 +991,19 @@ impl DisplaySyncBundle {
                         g.retarget_virtual_display(new_id);
                     }
                 }
+                if self.is_superseded() {
+                    return (width, height);
+                }
+                *applied_plan = None;
+            }
+            if may_replace && block && consumed {
+                if self.is_superseded() {
+                    return (width, height);
+                }
+                #[cfg(target_os = "macos")]
+                if let Some(gfx) = self.gfx.as_ref() {
+                    let _ = gfx.take_reactivate_request();
+                }
             }
         }
         // Tell the display how to reach this session when its replacement is
@@ -938,6 +1016,9 @@ impl DisplaySyncBundle {
                 || self.captured_primary.is_some()
                 || self.shielded_primary.is_some();
             if let (true, Some(gfx)) = (can_defer, self.gfx.clone()) {
+                if self.is_superseded() {
+                    return (width, height);
+                }
                 // The size is read when the replacement is ready, not now: by then
                 // the session may have been resized, and a reactivation at a stale
                 // size would resize it back.
@@ -964,6 +1045,9 @@ impl DisplaySyncBundle {
                 if applied_plan.as_ref() == Some(p) {
                     return (width, height);
                 }
+                if self.is_superseded() {
+                    return (width, height);
+                }
                 vd.apply_plan_with(p, may_replace).map(|applied| {
                     tracing::info!(
                         target: "macrdp::negotiator",
@@ -980,16 +1064,25 @@ impl DisplaySyncBundle {
                 if (cur_w as u16, cur_h as u16) == (width, height) {
                     return (width, height);
                 }
+                if self.is_superseded() {
+                    return (width, height);
+                }
                 vd.resize(u32::from(width), u32::from(height))
             }
         };
         // While a replacement is still being built the session runs on the old
         // display; keep the plan unapplied so the swap re-applies it.
         if result.is_ok() && !vd.swap_pending() {
+            if self.is_superseded() {
+                return (width, height);
+            }
             *applied_plan = plan;
         }
         match result {
             Ok(()) => {
+                if self.is_superseded() {
+                    return (width, height);
+                }
                 let vd_id = vd.display_id();
                 tracing::info!(
                     width,
@@ -1125,6 +1218,14 @@ impl DisplaySyncBundle {
                 (width, height)
             }
             Err(e) => {
+                if self.is_superseded() {
+                    tracing::debug!(
+                        my_gen = self.my_gen,
+                        error = ?e,
+                        "virtual display sync failed after being superseded — not clobbering desktop_size"
+                    );
+                    return (width, height);
+                }
                 // Keep serving what the display currently shows: the last applied
                 // plan's capture size, else the known backing pixel size rounded
                 // down to even, else the requested size. Never use size_pts().
@@ -2329,6 +2430,14 @@ mod tests {
     }
 
     #[test]
+    fn sync_superseded_detects_generation_mismatch() {
+        assert!(!sync_superseded(1, 1));
+        assert!(sync_superseded(1, 2));
+        assert!(sync_superseded(2, 1));
+        assert!(sync_superseded(0, 1));
+    }
+
+    #[test]
     fn should_block_for_swap_skips_blocking_when_live_matches_and_pending_is_stale() {
         assert!(!should_block_for_swap(false, false, true));
         assert!(!should_block_for_swap(false, true, true));
@@ -2336,6 +2445,14 @@ mod tests {
         assert!(should_block_for_swap(true, false, true));
         assert!(should_block_for_swap(true, true, true));
         assert!(!should_block_for_swap(true, true, false));
+    }
+
+    #[test]
+    fn should_discard_pending_swap_only_when_live_satisfies_and_pending_mismatches() {
+        assert!(should_discard_pending_swap(true, false));
+        assert!(!should_discard_pending_swap(true, true));
+        assert!(!should_discard_pending_swap(false, false));
+        assert!(!should_discard_pending_swap(false, true));
     }
 
     #[test]

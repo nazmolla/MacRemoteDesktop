@@ -3,7 +3,7 @@
 //! per-connection input choices. Forwards every call to the wrapped handler.
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -21,6 +21,10 @@ pub struct ClientAdvert {
     /// Set once per connection (never on a reactivation); taken by the first
     /// display sync, the only point where the display may still be replaced.
     new_connection: AtomicBool,
+    /// Bumped at every connection's handshake (before its display sync starts),
+    /// so a display sync still running for an evicted connection can tell it
+    /// has been superseded even before the new connection's sync is spawned.
+    connection_seq: AtomicU64,
     /// One display plan per client monitor; `None` for a single-monitor client.
     monitor_plans: std::sync::Mutex<Option<Vec<crate::negotiator::display::MonitorPlan>>>,
 }
@@ -32,6 +36,11 @@ impl ClientAdvert {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
+    }
+
+    /// Sequence number of the latest connection's handshake.
+    pub fn connection_seq(&self) -> u64 {
+        self.connection_seq.load(Ordering::Acquire)
     }
 
     /// True once per connection, for the first caller.
@@ -163,6 +172,7 @@ impl ConnectionHandler for NegotiationHandler {
         self.advert
             .scale_pct
             .store(info.desktop_scale_factor.unwrap_or(0), Ordering::Relaxed);
+        self.advert.connection_seq.fetch_add(1, Ordering::AcqRel);
         self.advert.new_connection.store(true, Ordering::Release);
         let plans = crate::negotiator::display::plan_monitors(
             &info.monitors,

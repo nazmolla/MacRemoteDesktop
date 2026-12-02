@@ -38,6 +38,17 @@ pub enum SwapOutcome {
     /// reconnected at another size while it was being built); it was
     /// discarded and the current display stays.
     Stale,
+    /// Marked unwanted while still building; its own builder thread
+    /// dropped it without waking the session.
+    Discarded,
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) const DISCARDED_SWAP_ERR: &str = "background display no longer wanted";
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn is_discarded_swap_error(err: &anyhow::Error) -> bool {
+    err.to_string() == DISCARDED_SWAP_ERR
 }
 
 /// The mode a hosted display is asked for under `plan`, as
@@ -141,6 +152,22 @@ pub(crate) fn next_display_serial() -> u32 {
             return format_display_serial(std::process::id(), n);
         }
     }
+}
+
+/// Prune retiring display entries that have left `online` or are older than
+/// `max_age`, returning the display ids that are still online and must be
+/// waited on before creating the next virtual display.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn prune_retiring(
+    entries: &mut Vec<(u32, std::time::Instant)>,
+    online: &[u32],
+    now: std::time::Instant,
+    max_age: std::time::Duration,
+) -> Vec<u32> {
+    entries.retain(|&(id, registered_at)| {
+        now.saturating_duration_since(registered_at) <= max_age && online.contains(&id)
+    });
+    entries.iter().map(|&(id, _)| id).collect()
 }
 
 /// The display the session is on, shared by everything that addresses it
@@ -319,6 +346,71 @@ mod macos {
     use super::host::HostProcess;
     use super::host_proto::{HostMode, HostReply};
 
+    /// Display ids owned by helpers that have been dropped (or handed to a
+    /// drop thread) and may still be tearing down asynchronously in
+    /// WindowServer. `start_host_keep` waits for these to leave
+    /// `CGGetOnlineDisplayList` before spawning a new helper so destroy and
+    /// create never overlap. The display currently serving the session is
+    /// never registered here.
+    static RETIRING: std::sync::Mutex<Vec<(u32, std::time::Instant)>> =
+        std::sync::Mutex::new(Vec::new());
+
+    fn register_retiring(display_id: u32) {
+        if display_id != 0 {
+            RETIRING
+                .lock_or_recover()
+                .push((display_id, std::time::Instant::now()));
+        }
+    }
+
+    fn wait_for_retiring_displays() {
+        const POLL: Duration = Duration::from_millis(50);
+        const CAP: Duration = Duration::from_secs(10);
+        const MAX_AGE: Duration = Duration::from_secs(30);
+
+        if RETIRING.lock_or_recover().is_empty() {
+            return;
+        }
+        let started = std::time::Instant::now();
+        let deadline = started + CAP;
+        let mut waited = false;
+        loop {
+            let online = match online_displays() {
+                Ok(list) => list,
+                Err(e) => {
+                    tracing::warn!(
+                        error = e,
+                        "CGGetOnlineDisplayList failed while waiting for retiring displays — proceeding"
+                    );
+                    return;
+                }
+            };
+            let still_online = {
+                let mut retiring = RETIRING.lock_or_recover();
+                super::prune_retiring(&mut retiring, &online, std::time::Instant::now(), MAX_AGE)
+            };
+            if still_online.is_empty() {
+                if waited {
+                    tracing::info!(
+                        waited_ms = started.elapsed().as_millis() as u64,
+                        "retiring virtual display(s) went offline"
+                    );
+                }
+                return;
+            }
+            if std::time::Instant::now() >= deadline {
+                tracing::warn!(
+                    waited_ms = started.elapsed().as_millis() as u64,
+                    ?still_online,
+                    "timed out waiting for retiring virtual display(s) to go offline — proceeding"
+                );
+                return;
+            }
+            waited = true;
+            std::thread::sleep(POLL);
+        }
+    }
+
     /// Start a helper and create its display at `pixels_w × pixels_h`, `scale`×.
     fn start_host(
         serial: u32,
@@ -345,6 +437,7 @@ mod macos {
         pixels_h: u32,
         scale: u32,
     ) -> Result<(HostProcess, HostReply)> {
+        wait_for_retiring_displays();
         private_api::wait_for_change_slot();
         let started = std::time::Instant::now();
         let mut proc = HostProcess::spawn(crate::brand::NAME)?;
@@ -392,7 +485,7 @@ mod macos {
         deferred_fallback: Option<(u32, u32, u32)>,
         /// Background builds that were no longer wanted, removed off the
         /// session's path by [`Self::release_discarded`].
-        discarded: Vec<HostProcess>,
+        discarded: Vec<(HostProcess, u32)>,
         /// The mode the helper last reported for the current display. Viga
         /// can't always read a display it did not create (2026-12-02: right
         /// after a swap, `CGDisplayCopyDisplayMode` returned nothing for the
@@ -412,6 +505,9 @@ mod macos {
         /// A new connection is waiting for this build itself, so the
         /// background thread need not ask for a reactivation.
         claimed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        /// The live display already satisfies the session and this build does
+        /// not; drop the built host in its own thread without notifying.
+        discard_on_finish: std::sync::Arc<std::sync::atomic::AtomicBool>,
     }
 
     impl VirtualDisplay {
@@ -532,6 +628,15 @@ mod macos {
                 .is_some_and(|p| super::swap_still_wanted(p.want, wanted))
         }
 
+        /// Mark the in-flight background build to be dropped on its own thread
+        /// once it finishes, without notifying the live session.
+        pub fn discard_pending_swap_on_finish(&mut self) {
+            if let Some(p) = self.pending_swap.as_ref() {
+                p.discard_on_finish
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+
         /// The modes that satisfy `plan` on this display (its target and the
         /// 1× fallback), or `None` for an in-process display (never swapped).
         pub fn plan_modes(
@@ -551,7 +656,8 @@ mod macos {
 
         /// Remove discarded background displays off the session's path.
         pub fn release_discarded(&mut self) {
-            for proc in self.discarded.drain(..) {
+            for (proc, display_id) in self.discarded.drain(..) {
+                register_retiring(display_id);
                 std::thread::spawn(move || drop(proc));
             }
         }
@@ -594,6 +700,8 @@ mod macos {
             let (tx, rx) = std::sync::mpsc::channel();
             let claimed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let thread_claimed = claimed.clone();
+            let discard_on_finish = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let thread_discard = discard_on_finish.clone();
             std::thread::spawn(move || {
                 let started = std::time::Instant::now();
                 let built = (|| -> Result<(HostProcess, HostMode)> {
@@ -622,7 +730,19 @@ mod macos {
                     serial = new_serial,
                     "background display host finished"
                 );
-                let _ = tx.send(built);
+                if thread_discard.load(std::sync::atomic::Ordering::SeqCst) {
+                    if let Ok((proc, mode)) = built {
+                        register_retiring(mode.display_id);
+                        drop(proc);
+                    }
+                    let _ = tx.send(Err(anyhow!(super::DISCARDED_SWAP_ERR)));
+                    return;
+                }
+                if let Err(std::sync::mpsc::SendError(Ok((proc, mode)))) = tx.send(built) {
+                    register_retiring(mode.display_id);
+                    drop(proc);
+                    return;
+                }
                 // A new connection waiting on this build swaps it itself; a
                 // reactivation would only re-run that connection's setup.
                 if !thread_claimed.load(std::sync::atomic::Ordering::SeqCst) {
@@ -637,6 +757,7 @@ mod macos {
                 serial: new_serial,
                 want,
                 claimed,
+                discard_on_finish,
             });
             tracing::info!(
                 points_w,
@@ -670,9 +791,12 @@ mod macos {
             block: bool,
             wanted: Option<&[(u32, u32, u32)]>,
         ) -> Option<Result<super::SwapOutcome>> {
-            // Longer than host::COMMAND_TIMEOUT (45 s) so a slow but live
-            // helper command finishes instead of timing out early.
-            const SWAP_WAIT_TIMEOUT: Duration = Duration::from_secs(50);
+            // Bound how long a connecting session blocks waiting for an
+            // in-flight background build (holding the VirtualDisplay lock). On
+            // timeout the build stays pending with `claimed = false` so the
+            // session serves the interim display now and swaps once the
+            // background thread finishes and notifies it.
+            const SWAP_WAIT_TIMEOUT: Duration = Duration::from_secs(15);
 
             let pending = self.pending_swap.take()?;
             if block {
@@ -723,6 +847,13 @@ mod macos {
             };
             let (new_proc, mode) = match built {
                 Ok(v) => v,
+                Err(e) if super::is_discarded_swap_error(&e) => {
+                    tracing::info!(
+                        serial = pending.serial,
+                        "background display no longer wanted — dropped off-thread"
+                    );
+                    return Some(Ok(super::SwapOutcome::Discarded));
+                }
                 Err(e) => return Some(Err(e)),
             };
             let built_target = super::mode_to_target(
@@ -738,10 +869,11 @@ mod macos {
                     wanted = ?wanted,
                     "discarding a background display built for a previous session size"
                 );
-                self.discarded.push(new_proc);
+                self.discarded.push((new_proc, mode.display_id));
                 return Some(Ok(super::SwapOutcome::Stale));
             }
             let Backend::Host { proc, serial } = &mut self._handle else {
+                register_retiring(mode.display_id);
                 return Some(Err(anyhow!("only a hosted display can be swapped")));
             };
             let old = proc.replace(new_proc);
@@ -755,6 +887,7 @@ mod macos {
             // The old display is no longer addressed by anything; its slow
             // removal happens off the session's path.
             if let Some(old) = old {
+                register_retiring(old_id);
                 std::thread::spawn(move || drop(old));
             }
             tracing::info!(
@@ -785,7 +918,10 @@ mod macos {
             // The old helper removes its display (under the machine-wide lock)
             // before the new one is created.
             let teardown = std::time::Instant::now();
-            drop(proc.take());
+            if let Some(old) = proc.take() {
+                register_retiring(old_id);
+                drop(old);
+            }
             tracing::info!(
                 took_ms = teardown.elapsed().as_millis() as u64,
                 "previous display host removed"
@@ -1038,7 +1174,10 @@ mod macos {
         /// empty slice removes them. Hosted displays only. Returns the new ids.
         pub fn set_extra_monitors(&mut self, monitors: &[(i32, i32, u32, u32)]) -> Result<Vec<u32>> {
             // Each old helper removes its display under the machine-wide lock.
-            self.extras.clear();
+            for (proc, id) in self.extras.drain(..) {
+                register_retiring(id);
+                drop(proc);
+            }
             if monitors.is_empty() {
                 return Ok(Vec::new());
             }
@@ -1186,6 +1325,22 @@ mod macos {
                 .map_err(|e| anyhow!("CGCompleteDisplayConfiguration (re-anchor): CGError {e}"))?;
             self.origin_pts = (0.0, 0.0);
             Ok(true)
+        }
+    }
+
+    impl Drop for VirtualDisplay {
+        fn drop(&mut self) {
+            if let Backend::Host { proc, .. } = &self._handle {
+                if proc.is_some() {
+                    register_retiring(self.display_id);
+                }
+            }
+            for &(_, id) in &self.extras {
+                register_retiring(id);
+            }
+            for &(_, id) in &self.discarded {
+                register_retiring(id);
+            }
         }
     }
 
@@ -2646,6 +2801,7 @@ mod stub {
         pub fn pending_swap_matches(&self, _wanted: Option<&[(u32, u32, u32)]>) -> bool {
             false
         }
+        pub fn discard_pending_swap_on_finish(&mut self) {}
         pub fn complete_pending_swap(
             &mut self,
             _block: bool,
@@ -2998,5 +3154,45 @@ mod swap_tests {
         let actual = mode_to_target(1718, 1335, 1718, 1335).unwrap();
         let wanted_1x = acceptable_modes(&plan(1718, 1335, 100), false);
         assert!(swap_still_wanted(actual, Some(&wanted_1x)));
+    }
+
+    #[test]
+    fn prune_retiring_drops_offline_and_expired_entries() {
+        use super::prune_retiring;
+        use std::time::{Duration, Instant};
+
+        let now = Instant::now();
+        let max_age = Duration::from_secs(30);
+        let fresh = now - Duration::from_secs(5);
+        let edge = now - Duration::from_secs(30);
+        let stale = now - Duration::from_secs(31);
+
+        let mut entries = vec![
+            (10, fresh), // online & fresh -> keep
+            (11, fresh), // offline & fresh -> prune
+            (12, edge),  // online & at exact max_age -> keep
+            (13, stale), // online & older than max_age -> prune
+        ];
+        let online = [10, 12, 13, 99];
+
+        let pending = prune_retiring(&mut entries, &online, now, max_age);
+        assert_eq!(pending, vec![10, 12]);
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].0, 10);
+        assert_eq!(entries[1].0, 12);
+
+        // Once 10 and 12 leave the online list, nothing remains.
+        let pending = prune_retiring(&mut entries, &[99], now, max_age);
+        assert!(pending.is_empty());
+        assert!(entries.is_empty());
+    }
+
+    #[test]
+    fn discarded_swap_error_is_recognized() {
+        use super::{is_discarded_swap_error, DISCARDED_SWAP_ERR};
+        assert!(is_discarded_swap_error(&anyhow::anyhow!(DISCARDED_SWAP_ERR)));
+        assert!(!is_discarded_swap_error(&anyhow::anyhow!(
+            "background display host vanished"
+        )));
     }
 }
