@@ -48,6 +48,10 @@ static int gLockFd = -1;
 // Set once a mode was selected explicitly; that freezes the mode list, so later re-modes
 // must go through a fresh host.
 static int gPinned;
+// Last scale committed successfully (0 = unknown, 1 = 1x, 2 = 2x). Needed because the
+// creator process often sees CGDisplayCopyDisplayMode == NULL and CGDisplayPixelsWide/High
+// report points on Retina modes.
+static unsigned gCurScale;
 
 static void reply(NSString *s) {
   printf("%s\n", s.UTF8String);
@@ -69,14 +73,26 @@ static BOOL currentIs(CGDirectDisplayID did, unsigned ptw, unsigned pw, unsigned
 }
 
 // The process that creates a display can be left with an empty mode cache for it
-// (CGDisplayCopyDisplayMode returns NULL while other processes see the mode), so the 1×
-// check uses values WindowServer answers directly. At 1× points equal pixels.
+// (CGDisplayCopyDisplayMode returns NULL while other processes see the mode). When
+// WindowServer does return a mode, verify backing pixels directly; otherwise fall back
+// to bounds/pixels, which report points on Retina, so refuse to match 1x while we know
+// the display is at 2x.
 static BOOL oneXIs(CGDirectDisplayID did, unsigned pw, unsigned ph, unsigned cur[4]) {
+  CGDisplayModeRef m = CGDisplayCopyDisplayMode(did);
+  if (m) {
+    cur[0] = (unsigned)CGDisplayModeGetWidth(m);
+    cur[1] = (unsigned)CGDisplayModeGetHeight(m);
+    cur[2] = (unsigned)CGDisplayModeGetPixelWidth(m);
+    cur[3] = (unsigned)CGDisplayModeGetPixelHeight(m);
+    CGDisplayModeRelease(m);
+    return cur[0] == pw && cur[1] == ph && cur[2] == pw && cur[3] == ph;
+  }
   CGRect b = CGDisplayBounds(did);
   cur[0] = (unsigned)b.size.width;
   cur[1] = (unsigned)b.size.height;
   cur[2] = (unsigned)CGDisplayPixelsWide(did);
   cur[3] = (unsigned)CGDisplayPixelsHigh(did);
+  if (gCurScale == 2) return NO;
   return cur[0] == pw && cur[1] == ph && cur[2] == pw && cur[3] == ph;
 }
 
@@ -89,7 +105,8 @@ static BOOL waitOneX(CGDirectDisplayID did, unsigned pw, unsigned ph, double sec
   return oneXIs(did, pw, ph, cur);
 }
 
-static NSString *okReply(CGDirectDisplayID did, const unsigned cur[4]) {
+static NSString *okReply(CGDirectDisplayID did, const unsigned cur[4], unsigned scale) {
+  gCurScale = scale;
   return [NSString stringWithFormat:@"ok %u %u %u %u %u", did, cur[0], cur[1], cur[2], cur[3]];
 }
 
@@ -136,15 +153,29 @@ static NSString *commit(unsigned pw, unsigned ph, unsigned scale) {
   // A pinned host can't change mode, but asking for the mode it is already in is
   // not a change: answer it, or a same-size reconnect would rebuild the display.
   if (gPinned) {
-    if (scale == 1 ? oneXIs(did, pw, ph, cur) : currentIs(did, ptw, pw, cur)) return okReply(did, cur);
+    if (scale == 1 ? oneXIs(did, pw, ph, cur) : currentIs(did, ptw, pw, cur))
+      return okReply(did, cur, scale);
     return @"err needs-replace";
   }
 
   if (scale == 1) {
-    if (oneXIs(did, pw, ph, cur)) return okReply(did, cur);
+    if (oneXIs(did, pw, ph, cur)) return okReply(did, cur, 1);
+    if (gCurScale == 2) {
+      // Leaving a Retina mode. When this process can't read its own mode, the only proof
+      // the 1x registration took effect is the point size changing, so a 1x request at
+      // the current Retina point size is unverifiable: let a fresh host do it.
+      CGRect before = CGDisplayBounds(did);
+      CGDisplayModeRef readable = CGDisplayCopyDisplayMode(did);
+      if (readable) CGDisplayModeRelease(readable);
+      if ((unsigned)before.size.width == pw && (unsigned)before.size.height == ph && !readable)
+        return @"err needs-replace";
+      // A single-mode hiDPI=0 registration can only become current at 1x, so once the
+      // point size changes to pw x ph, bounds/pixels are trustworthy again.
+      gCurScale = 0;
+    }
     for (int attempt = 0; attempt < 2; attempt++) {
       if (!registerMode(ptw, pth, 0)) return @"err applySettings rejected";
-      if (waitOneX(did, pw, ph, 3.0, cur)) return okReply(did, cur);
+      if (waitOneX(did, pw, ph, 3.0, cur)) return okReply(did, cur, 1);
     }
     CGDirectDisplayID ids[32];
     uint32_t n = 0;
@@ -157,9 +188,9 @@ static NSString *commit(unsigned pw, unsigned ph, unsigned scale) {
                                       b.size.width, b.size.height, n];
   }
 
-  if (currentIs(did, ptw, pw, cur)) return okReply(did, cur);
+  if (currentIs(did, ptw, pw, cur)) return okReply(did, cur, 2);
   if (!registerMode(ptw, pth, 1)) return @"err applySettings rejected";
-  if (waitCurrent(did, ptw, pw, 2.0, cur)) return okReply(did, cur);
+  if (waitCurrent(did, ptw, pw, 2.0, cur)) return okReply(did, cur, 2);
   CGDisplayModeRef want = NULL;
   for (int i = 0; i < 100 && !want; i++) {
     want = findMode(did, ptw, pth, pw);
@@ -176,7 +207,7 @@ static NSString *commit(unsigned pw, unsigned ph, unsigned scale) {
   CGDisplayModeRelease(want);
   gPinned = 1;
   if (e != kCGErrorSuccess) return @"err needs-replace";
-  if (waitCurrent(did, ptw, pw, 3.0, cur)) return okReply(did, cur);
+  if (waitCurrent(did, ptw, pw, 3.0, cur)) return okReply(did, cur, 2);
   return @"err needs-replace";
 }
 
@@ -219,13 +250,15 @@ static void settle(void) {
   CFAbsoluteTime start = CFAbsoluteTimeGetCurrent(), stableSince = start;
   NSString *last = displaySignature();
   while (CFAbsoluteTimeGetCurrent() - start < 5.0) {
-    pump();
-    NSString *now = displaySignature();
-    if (![now isEqualToString:last]) {
-      last = now;
-      stableSince = CFAbsoluteTimeGetCurrent();
-    } else if (CFAbsoluteTimeGetCurrent() - stableSince >= 0.25) {
-      return;
+    @autoreleasepool {
+      pump();
+      NSString *now = displaySignature();
+      if (![now isEqualToString:last]) {
+        last = now;
+        stableSince = CFAbsoluteTimeGetCurrent();
+      } else if (CFAbsoluteTimeGetCurrent() - stableSince >= 0.25) {
+        return;
+      }
     }
   }
   fprintf(stderr, "settle: still reconfiguring after 5 s\n");
@@ -260,10 +293,14 @@ static NSString *create(unsigned serial, unsigned pw, unsigned ph, unsigned scal
   d.greenPrimary = CGPointMake(0.30, 0.60);
   d.bluePrimary = CGPointMake(0.15, 0.06);
   d.whitePoint = CGPointMake(0.3127, 0.3290);
+  // Ensure any prior helper's removal (especially a pinned helper that exited to
+  // release its AppOnly override) has finished settling before creating a new display.
+  settle();
   // A replaced host's display leaves asynchronously; the same identity is rejected until then.
   int waited = 0;
-  for (; waited < 250 && identityOnline(serial); waited++) pump();
-  if (waited) fprintf(stderr, "waited %d ms for the previous display to leave\n", waited * 20);
+  CFAbsoluteTime leaveDeadline = CFAbsoluteTimeGetCurrent() + 5.0;
+  for (; identityOnline(serial) && CFAbsoluteTimeGetCurrent() < leaveDeadline; waited++) pump();
+  if (waited) fprintf(stderr, "waited %d polls for the previous display to leave\n", waited);
   for (int i = 0; i < 2 && !gDisplay; i++) {
     gDisplay = [[CGVirtualDisplay alloc] initWithDescriptor:d];
     if (!gDisplay) usleep(500000);
@@ -284,19 +321,38 @@ static NSString *locked(NSString * (^op)(void)) {
 static void destroy(void) {
   if (!gDisplay) return;
   lockAll();
-  gDisplay = nil;
-  for (int i = 0; i < 250 && identityOnline(gSerial); i++) pump();
-  settle();
+  @autoreleasepool {
+    gDisplay = nil;
+  }
+  gCurScale = 0;
+  // A pinned helper holds a kCGConfigureForAppOnly explicit mode configuration,
+  // which only reverts when the CGS connection closes on process exit. Skip the
+  // leave/settle waits and exit promptly so process exit releases both the CGS
+  // connection and the flock; the next helper's create() settles under the lock.
+  if (gPinned) return;
+  CFAbsoluteTime deadline = CFAbsoluteTimeGetCurrent() + 5.0;
+  while (identityOnline(gSerial) && CFAbsoluteTimeGetCurrent() < deadline) {
+    @autoreleasepool {
+      pump();
+    }
+  }
+  @autoreleasepool {
+    settle();
+  }
   unlockAll();
 }
 
 int main(int argc, char **argv) {
-  @autoreleasepool {
-    // If Viga dies mid-reply, finish the command and still remove the display under the lock.
-    signal(SIGPIPE, SIG_IGN);
-    if (argc > 1) gName = @(argv[1]);
-    char line[256];
-    while (fgets(line, sizeof line, stdin)) {
+  // If Viga dies mid-reply, finish the command and still remove the display under the lock.
+  signal(SIGPIPE, SIG_IGN);
+  if (argc > 1) {
+    @autoreleasepool {
+      gName = @(argv[1]);
+    }
+  }
+  char line[256];
+  while (fgets(line, sizeof line, stdin)) {
+    @autoreleasepool {
       unsigned a, b, c, d;
       if (sscanf(line, "create %u %u %u %u", &a, &b, &c, &d) == 4)
         reply(locked(^{ return create(a, b, c, d); }));
@@ -307,7 +363,7 @@ int main(int argc, char **argv) {
       else
         reply(@"err unknown command");
     }
-    destroy();
   }
+  destroy();
   return 0;
 }

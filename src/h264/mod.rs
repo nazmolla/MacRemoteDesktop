@@ -2528,6 +2528,8 @@ impl GfxServerFactory for Gfx {
         } else {
             ceiling_bps
         };
+        // Clear any reactivation request left over from a previous connection.
+        self.reactivate_request.store(0, Ordering::Relaxed);
         *lock_ctx(&self.ctx) = Some(ConnectionContext {
             avc444: false,
             avc444_buf: Avc444Buffers::default(),

@@ -3,6 +3,11 @@
 /// Virtual displays are registered with an 8192×8192 maximum (MS-RDPBCGR limit).
 pub const MAX_BACKING_PX: u32 = 8192;
 
+/// Minimum point size for a Retina mode: macOS rejects sub-640×480 point
+/// modes as unusable for desktop GUI, burning ~12 s polling before falling back.
+pub const MIN_RETINA_POINTS_W: u32 = 640;
+pub const MIN_RETINA_POINTS_H: u32 = 480;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClientMonitor {
     pub width_px: u32,
@@ -62,6 +67,11 @@ pub fn plan_display(m: ClientMonitor) -> DisplayPlan {
     } else {
         (div_round(w * 100, scale), div_round(h * 100, scale))
     };
+    if pw < MIN_RETINA_POINTS_W || ph < MIN_RETINA_POINTS_H {
+        return one_x(format!(
+            "1× at {w}×{h}: Retina {pw}×{ph} pt for {scale}% is below {MIN_RETINA_POINTS_W}×{MIN_RETINA_POINTS_H} pt minimum"
+        ));
+    }
     if 2 * pw > MAX_BACKING_PX || 2 * ph > MAX_BACKING_PX {
         return one_x(format!(
             "1× at {w}×{h}: Retina backing {}×{} for {scale}% would exceed {MAX_BACKING_PX} px",
@@ -223,6 +233,33 @@ mod tests {
         let p = plan_display(m(3840, 2160, 300));
         assert_eq!((p.points_w, p.points_h, p.hidpi), (1920, 1080, true));
         assert!(p.reason.contains("300%"), "{}", p.reason);
+    }
+
+    #[test]
+    fn plan_display_skips_retina_below_640x480_points() {
+        let p = plan_display(m(1194, 868, 200));
+        assert_eq!(
+            (p.points_w, p.points_h, p.hidpi, p.capture_w, p.capture_h),
+            (1194, 868, false, 1194, 868)
+        );
+        assert_eq!(p.mode, ScaleMode::OneX);
+        assert!(p.reason.contains("640×480"), "{}", p.reason);
+
+        // Just below width or height cutoff -> 1×.
+        assert_eq!(plan_display(m(1278, 960, 200)).mode, ScaleMode::OneX);
+        assert_eq!(plan_display(m(1280, 958, 200)).mode, ScaleMode::OneX);
+
+        // At and above cutoff -> Retina.
+        let min_ok = plan_display(m(1280, 960, 200));
+        assert_eq!((min_ok.points_w, min_ok.points_h, min_ok.hidpi), (640, 480, true));
+        assert_eq!(min_ok.mode, ScaleMode::Retina);
+
+        let big = plan_display(m(3436, 2670, 200));
+        assert_eq!(
+            (big.points_w, big.points_h, big.hidpi, big.capture_w, big.capture_h),
+            (1718, 1335, true, 3436, 2670)
+        );
+        assert_eq!(big.mode, ScaleMode::Retina);
     }
 }
 

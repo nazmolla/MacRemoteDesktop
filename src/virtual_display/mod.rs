@@ -99,6 +99,50 @@ pub(crate) fn mode_matches(current: (u32, u32, u32, u32), want: (u32, u32, u32))
     scale != 0 && current == (pw / scale, ph / scale, pw, ph)
 }
 
+/// Convert a reported `(points_w, points_h, pixels_w, pixels_h)` mode into the
+/// `(pixels_w, pixels_h, scale)` tuple used by `acceptable_modes` /
+/// `swap_still_wanted`. Returns `None` if dimensions are zero or inconsistent.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn mode_to_target(
+    points_w: u32,
+    points_h: u32,
+    pixels_w: u32,
+    pixels_h: u32,
+) -> Option<(u32, u32, u32)> {
+    if points_w == 0 || points_h == 0 {
+        return None;
+    }
+    let scale = pixels_w / points_w;
+    if scale == 0 || points_w.checked_mul(scale) != Some(pixels_w) || points_h.checked_mul(scale) != Some(pixels_h) {
+        return None;
+    }
+    Some((pixels_w, pixels_h, scale))
+}
+
+/// Format a display serial from `pid` and a non-zero 12-bit sequence counter.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn format_display_serial(pid: u32, n: u32) -> u32 {
+    let seq = n & 0xFFF;
+    let seq = if seq == 0 { 1 } else { seq };
+    ((pid & 0xFFFFF) << 12) | seq
+}
+
+/// Allocate a helper display serial never used before in this process.
+/// WindowServer caches mode lists per vendor/product/serial, so reusing a
+/// serial inherits a stale mode list and can also collide a discarded
+/// background build with a new one.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn next_display_serial() -> u32 {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static NEXT: AtomicU32 = AtomicU32::new(1);
+    loop {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed) & 0xFFF;
+        if n != 0 {
+            return format_display_serial(std::process::id(), n);
+        }
+    }
+}
+
 /// The display the session is on, shared by everything that addresses it
 /// (capture, input, audio, overlays). Fixed for a connection's lifetime; a
 /// replaced virtual display publishes its new id here between connections.
@@ -432,9 +476,7 @@ mod macos {
 
         /// A 1× display at `width × height` owned by a fresh helper process.
         fn new_hosted(width: u32, height: u32) -> Result<Self> {
-            // One serial for every host this process starts: replacements
-            // reuse the identity (the helper waits for the old one to leave).
-            let serial = std::process::id().wrapping_mul(64).wrapping_add(63);
+            let serial = super::next_display_serial();
             let (proc, mode) = start_host(serial, width, height, 1)?;
             let first_mode = mode;
             let mut vd = Self {
@@ -461,7 +503,7 @@ mod macos {
         /// The display's current mode, `(points_w, points_h, pixels_w,
         /// pixels_h)`: as WindowServer reports it, else as the helper last
         /// reported it for this display.
-        fn known_mode(&self) -> Option<(u32, u32, u32, u32)> {
+        pub fn known_mode(&self) -> Option<(u32, u32, u32, u32)> {
             private_api::current_mode(self.display_id).or_else(|| {
                 self.last_mode
                     .filter(|m| m.display_id == self.display_id)
@@ -481,6 +523,13 @@ mod macos {
         /// A replacement host is being built; the session is on the old display.
         pub fn swap_pending(&self) -> bool {
             self.pending_swap.is_some()
+        }
+
+        /// Whether the in-flight background swap's target matches any mode in `wanted`.
+        pub fn pending_swap_matches(&self, wanted: Option<&[(u32, u32, u32)]>) -> bool {
+            self.pending_swap
+                .as_ref()
+                .is_some_and(|p| super::swap_still_wanted(p.want, wanted))
         }
 
         /// The modes that satisfy `plan` on this display (its target and the
@@ -537,8 +586,10 @@ mod macos {
             let Some((points_w, points_h, pixels_w, pixels_h)) = self.known_mode() else {
                 return refuse("current mode of the display is unreadable");
             };
-            // A different identity from the live display, so both can exist.
-            let new_serial = *serial ^ 1;
+            // Unique serial never used before in this process, so WindowServer
+            // never reuses a stale mode list or collides with a discarded build.
+            let old_serial = *serial;
+            let new_serial = super::next_display_serial();
             let fallback = self.deferred_fallback;
             let (tx, rx) = std::sync::mpsc::channel();
             let claimed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -568,12 +619,13 @@ mod macos {
                 tracing::info!(
                     took_ms = started.elapsed().as_millis() as u64,
                     ok = built.is_ok(),
+                    serial = new_serial,
                     "background display host finished"
                 );
                 let _ = tx.send(built);
                 // A new connection waiting on this build swaps it itself; a
                 // reactivation would only re-run that connection's setup.
-                if !thread_claimed.load(std::sync::atomic::Ordering::Acquire) {
+                if !thread_claimed.load(std::sync::atomic::Ordering::SeqCst) {
                     let current = notifier.lock_or_recover().clone();
                     if let Some(notify) = current {
                         notify();
@@ -592,6 +644,8 @@ mod macos {
                 want_w = want.0,
                 want_h = want.1,
                 scale = want.2,
+                old_serial,
+                new_serial,
                 "pinned display host — serving the existing display while the replacement is built"
             );
             Some(HostMode {
@@ -616,36 +670,71 @@ mod macos {
             block: bool,
             wanted: Option<&[(u32, u32, u32)]>,
         ) -> Option<Result<super::SwapOutcome>> {
+            // Longer than host::COMMAND_TIMEOUT (45 s) so a slow but live
+            // helper command finishes instead of timing out early.
+            const SWAP_WAIT_TIMEOUT: Duration = Duration::from_secs(50);
+
             let pending = self.pending_swap.take()?;
             if block {
-                pending.claimed.store(true, std::sync::atomic::Ordering::Release);
-            }
-            let received = if block {
-                // Bounded: a hung helper must not hold a new connection forever.
                 pending
-                    .rx
-                    .recv_timeout(Duration::from_secs(30))
-                    .map_err(|_| std::sync::mpsc::TryRecvError::Disconnected)
-            } else {
-                pending.rx.try_recv()
-            };
-            let built = match received {
-                Ok(b) => b,
-                Err(std::sync::mpsc::TryRecvError::Empty) => {
-                    self.pending_swap = Some(pending);
-                    return None;
+                    .claimed
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+            let built = if block {
+                match pending.rx.recv_timeout(SWAP_WAIT_TIMEOUT) {
+                    Ok(b) => b,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                        // Re-arm notification before checking once more so a
+                        // result that arrived on the timeout edge is not lost.
+                        pending
+                            .claimed
+                            .store(false, std::sync::atomic::Ordering::SeqCst);
+                        match pending.rx.try_recv() {
+                            Ok(b) => b,
+                            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                                tracing::warn!(
+                                    timeout_s = SWAP_WAIT_TIMEOUT.as_secs(),
+                                    serial = pending.serial,
+                                    "timed out waiting for background display host — keeping it pending"
+                                );
+                                self.pending_swap = Some(pending);
+                                return None;
+                            }
+                            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                                return Some(Err(anyhow!("background display host vanished")));
+                            }
+                        }
+                    }
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        return Some(Err(anyhow!("background display host vanished")));
+                    }
                 }
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    return Some(Err(anyhow!("background display host vanished")));
+            } else {
+                match pending.rx.try_recv() {
+                    Ok(b) => b,
+                    Err(std::sync::mpsc::TryRecvError::Empty) => {
+                        self.pending_swap = Some(pending);
+                        return None;
+                    }
+                    Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                        return Some(Err(anyhow!("background display host vanished")));
+                    }
                 }
             };
             let (new_proc, mode) = match built {
                 Ok(v) => v,
                 Err(e) => return Some(Err(e)),
             };
-            if !super::swap_still_wanted(pending.want, wanted) {
+            let built_target = super::mode_to_target(
+                mode.points_w,
+                mode.points_h,
+                mode.pixels_w,
+                mode.pixels_h,
+            );
+            if !super::swap_still_wanted(built_target.unwrap_or(pending.want), wanted) {
                 tracing::info!(
                     built_for = ?pending.want,
+                    built_mode = ?built_target,
                     wanted = ?wanted,
                     "discarding a background display built for a previous session size"
                 );
@@ -657,6 +746,7 @@ mod macos {
             };
             let old = proc.replace(new_proc);
             *serial = pending.serial;
+            let new_serial = *serial;
             let old_id = self.display_id;
             self.last_mode = Some(mode);
             self.display_id = mode.display_id;
@@ -670,6 +760,7 @@ mod macos {
             tracing::info!(
                 old_id,
                 new_id = mode.display_id,
+                serial = new_serial,
                 pixels_w = mode.pixels_w,
                 pixels_h = mode.pixels_h,
                 "swapped to the background display host"
@@ -680,11 +771,17 @@ mod macos {
         /// Swap the helper for a fresh one at the wanted mode. The display id
         /// changes, so this is only done before a connection starts using it.
         fn replace_host(&mut self, pixels_w: u32, pixels_h: u32, scale: u32) -> Result<HostMode> {
-            let Backend::Host { proc, serial } = &mut self._handle else {
+            if !matches!(self._handle, Backend::Host { .. }) {
                 return Err(anyhow!("only a hosted display can be replaced"));
-            };
-            let serial = *serial;
+            }
+            let new_serial = super::next_display_serial();
             let old_id = self.display_id;
+            // Clear cached mode as soon as the old host is dropped so a
+            // subsequent host_mode() cannot short-circuit against a dead id.
+            self.last_mode = None;
+            let Backend::Host { proc, serial } = &mut self._handle else {
+                unreachable!();
+            };
             // The old helper removes its display (under the machine-wide lock)
             // before the new one is created.
             let teardown = std::time::Instant::now();
@@ -693,7 +790,7 @@ mod macos {
                 took_ms = teardown.elapsed().as_millis() as u64,
                 "previous display host removed"
             );
-            let (new_proc, reply) = start_host_keep(serial, pixels_w, pixels_h, scale)?;
+            let (new_proc, reply) = start_host_keep(new_serial, pixels_w, pixels_h, scale)?;
             let mode = match reply {
                 HostReply::Ok(m) => m,
                 other => {
@@ -709,11 +806,14 @@ mod macos {
                     };
                     if !new_proc.is_broken() {
                         *proc = Some(new_proc);
+                        *serial = new_serial;
                     }
                     return Err(anyhow!(why));
                 }
             };
             *proc = Some(new_proc);
+            *serial = new_serial;
+            let live_serial = *serial;
             self.last_mode = Some(mode);
             self.display_id = mode.display_id;
             self.id_cell.set(mode.display_id);
@@ -721,6 +821,7 @@ mod macos {
             tracing::info!(
                 old_id,
                 new_id = mode.display_id,
+                serial = live_serial,
                 pixels_w,
                 pixels_h,
                 scale,
@@ -893,6 +994,9 @@ mod macos {
                 }
                 None => Err(anyhow!("no running display host")),
             };
+            if proc.as_ref().is_none_or(|p| p.is_broken()) {
+                self.last_mode = None;
+            }
             match attempt {
                 Ok(m) => {
                     if m.display_id != self.display_id {
@@ -938,12 +1042,11 @@ mod macos {
             if monitors.is_empty() {
                 return Ok(Vec::new());
             }
-            let Backend::Host { serial, .. } = &self._handle else {
+            if !matches!(self._handle, Backend::Host { .. }) {
                 return Err(anyhow!("multi-monitor needs the display host (MACRDP_DISPLAY_HOST)"));
-            };
-            let base = *serial;
-            for (i, &(_, _, w, h)) in monitors.iter().enumerate() {
-                let (proc, mode) = start_host(base.wrapping_add(1 + i as u32), w, h, 1)?;
+            }
+            for &(_, _, w, h) in monitors {
+                let (proc, mode) = start_host(super::next_display_serial(), w, h, 1)?;
                 self.extras.push((proc, mode.display_id));
             }
             let primary = CGDisplay::new(self.display_id).bounds().origin;
@@ -971,7 +1074,9 @@ mod macos {
         )]
         pub fn backing_pixels(&self) -> (u32, u32) {
             // Not CGDisplayPixelsWide: it reports points for Retina modes.
-            private_api::current_mode(self.display_id)
+            // Falls back to helper-reported `last_mode` when
+            // CGDisplayCopyDisplayMode returns NULL for a helper-owned display.
+            self.known_mode()
                 .map(|(_, _, pw, ph)| (pw, ph))
                 .unwrap_or((0, 0))
         }
@@ -2521,11 +2626,24 @@ mod stub {
         ) -> Result<super::AppliedMode> {
             Err(anyhow!("virtual display is macOS-only"))
         }
+        pub fn apply_plan_with(
+            &mut self,
+            _plan: &crate::negotiator::display::DisplayPlan,
+            _may_replace: bool,
+        ) -> Result<super::AppliedMode> {
+            Err(anyhow!("virtual display is macOS-only"))
+        }
+        pub fn known_mode(&self) -> Option<(u32, u32, u32, u32)> {
+            None
+        }
         pub fn backing_pixels(&self) -> (u32, u32) {
             (0, 0)
         }
         pub fn set_swap_notifier(&mut self, _n: std::sync::Arc<dyn Fn() + Send + Sync>) {}
         pub fn swap_pending(&self) -> bool {
+            false
+        }
+        pub fn pending_swap_matches(&self, _wanted: Option<&[(u32, u32, u32)]>) -> bool {
             false
         }
         pub fn complete_pending_swap(
@@ -2850,5 +2968,35 @@ mod swap_tests {
         assert!(mode_matches((1194, 868, 1194, 868), (1194, 868, 1)));
         assert!(!mode_matches((1194, 868, 1194, 868), (3436, 2670, 1)));
         assert!(!mode_matches((0, 0, 0, 0), (0, 0, 0)));
+    }
+
+    #[test]
+    fn display_serials_are_unique_and_skip_zero() {
+        use super::{format_display_serial, next_display_serial};
+        assert_eq!(format_display_serial(0x1234, 1), (0x1234 << 12) | 1);
+        assert_eq!(format_display_serial(0x1234, 0), (0x1234 << 12) | 1);
+        assert_eq!(format_display_serial(0x1234, 0x1000), (0x1234 << 12) | 1);
+
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..100 {
+            let s = next_display_serial();
+            assert_ne!(s & 0xFFF, 0, "low 12-bit sequence must never be 0");
+            assert!(seen.insert(s), "duplicate serial {s:#x}");
+        }
+    }
+
+    #[test]
+    fn mode_to_target_extracts_actual_scale_for_swap_matching() {
+        use super::mode_to_target;
+        assert_eq!(mode_to_target(1718, 1335, 3436, 2670), Some((3436, 2670, 2)));
+        assert_eq!(mode_to_target(1718, 1335, 1718, 1335), Some((1718, 1335, 1)));
+        assert_eq!(mode_to_target(0, 1335, 3436, 2670), None);
+        assert_eq!(mode_to_target(1718, 1335, 3436, 1335), None);
+
+        // A background build originally requested as 3436×2670@2x that fell back
+        // to 1× 1718×1335 satisfies a session that wants 1718×1335@1x.
+        let actual = mode_to_target(1718, 1335, 1718, 1335).unwrap();
+        let wanted_1x = acceptable_modes(&plan(1718, 1335, 100), false);
+        assert!(swap_still_wanted(actual, Some(&wanted_1x)));
     }
 }

@@ -172,6 +172,11 @@ impl PendingResize {
         self.inner.last_update_ms.load(Ordering::Relaxed) != 0
     }
 
+    /// Discard any pending resize request (e.g. from a previous connection).
+    pub fn clear(&self) {
+        self.inner.last_update_ms.store(0, Ordering::Relaxed);
+    }
+
     /// If a request has been outstanding for at least `debounce` with no
     /// newer request superseding it, consume and return it. Returns `None`
     /// if nothing is pending or it hasn't settled yet.
@@ -444,8 +449,10 @@ pub struct CaptureDisplay {
     /// Client-advertised scale/platform from the negotiator's handshake hook.
     /// `None` = negotiator not wired (tests / legacy paths).
     pub client_advert: Option<Arc<crate::negotiator::handler::ClientAdvert>>,
-    /// Display plan currently applied to the virtual display.
-    pub applied_plan: Option<crate::negotiator::display::DisplayPlan>,
+    /// Display plan currently applied to the virtual display. Shared behind a
+    /// mutex so the blocking sync task updates it even if `updates()` is
+    /// cancelled mid-await by a newer connection.
+    pub applied_plan: Arc<std::sync::Mutex<Option<crate::negotiator::display::DisplayPlan>>>,
     /// Capture tasks for a multi-monitor session's extra displays.
     #[cfg(target_os = "macos")]
     pub extra_capture: Vec<tokio::task::JoinHandle<()>>,
@@ -653,10 +660,33 @@ impl RdpServerDisplay for CaptureDisplay {
     }
 
     async fn updates(&mut self) -> Result<Box<dyn RdpServerDisplayUpdates>> {
-        // `sync_virtual_display` is a sync block (no awaits) so the display
-        // mutex guard never lives across an await point (Send bound on the
-        // returned future).
-        let (width, height) = self.sync_virtual_display();
+        // Run synchronous virtual-display work on a blocking thread so the
+        // server's async select! loop keeps accepting connections and evicting
+        // stale ones during a 12-40 s helper create/re-mode.
+        let (width, height, interim, vd_backing_px) = if let Some(vd) = self.virtual_display.clone()
+        {
+            let bundle = DisplaySyncBundle {
+                desktop_size: self.desktop_size.clone(),
+                virtual_display: vd,
+                client_advert: self.client_advert.clone(),
+                applied_plan: self.applied_plan.clone(),
+                pending_resize: self.pending_resize.clone(),
+                resync: self.resync.clone(),
+                has_session_tracker: self.session_tracker.is_some(),
+                captured_primary: self.captured_primary.clone(),
+                shielded_primary: self.shielded_primary.clone(),
+                #[cfg(target_os = "macos")]
+                gfx: self.gfx.clone(),
+            };
+            let out = tokio::task::spawn_blocking(move || bundle.sync())
+                .await
+                .map_err(|e| anyhow::anyhow!("virtual display sync task failed: {e}"))?;
+            self.screen_size_pts = out.screen_size_pts;
+            (out.size.0, out.size.1, out.interim, out.vd_backing_px)
+        } else {
+            let (w, h) = self.desktop_size.get();
+            (w, h, false, None)
+        };
         // Multi-monitor: this stream captures only the primary monitor.
         let layout = crate::multimon::current();
         let (width, height) = layout.as_ref().map_or((width, height), |l| l.monitors[0].size);
@@ -673,41 +703,107 @@ impl RdpServerDisplay for CaptureDisplay {
                     .collect();
             }
         }
-        // While the replacement display is still being built the session runs
-        // on the old display scaled to the client's size: letterbox it (and
-        // map input the same way) instead of stretching it out of proportion.
-        let interim = self
-            .virtual_display
-            .as_ref()
-            .is_some_and(|vd| vd.lock_or_recover().swap_pending());
-        self.build_updates(width, height, interim).await
+        self.build_updates(width, height, interim, vd_backing_px)
+            .await
     }
 }
 
-impl CaptureDisplay {
+/// Whether `complete_pending_swap` should block waiting for an in-flight
+/// background build. New connections normally wait so they don't race the
+/// build, unless the live display already satisfies the new plan and the
+/// pending build does not — in which case the new connection proceeds at once
+/// and the unwanted build is discarded when it arrives.
+fn should_block_for_swap(may_replace: bool, live_satisfies: bool, pending_matches: bool) -> bool {
+    may_replace && !(live_satisfies && !pending_matches)
+}
+
+/// Fallback session size when `sync_virtual_display` fails to apply a plan or
+/// resize: prefer the last applied plan's capture size, else the display's
+/// known backing pixel size rounded down to even (H.264 4:2:0 requires even
+/// dimensions), else keep the requested size. Never falls back to `size_pts()`
+/// (which is in points and may be odd).
+fn fallback_size_on_sync_err(
+    applied_plan: Option<&crate::negotiator::display::DisplayPlan>,
+    known_backing_px: Option<(u32, u32)>,
+    requested: (u16, u16),
+) -> (u16, u16) {
+    if let Some(p) = applied_plan {
+        return (saturate_u16(p.capture_w), saturate_u16(p.capture_h));
+    }
+    if let Some((pw, ph)) = known_backing_px {
+        let w = saturate_u16(pw) & !1;
+        let h = saturate_u16(ph) & !1;
+        if w >= 2 && h >= 2 {
+            return (w, h);
+        }
+    }
+    requested
+}
+
+/// Cloneable state moved onto `spawn_blocking` to keep the virtual display's
+/// mode in sync with the session without stalling the async accept loop.
+struct DisplaySyncBundle {
+    desktop_size: SharedDesktopSize,
+    virtual_display: Arc<std::sync::Mutex<crate::virtual_display::VirtualDisplay>>,
+    client_advert: Option<Arc<crate::negotiator::handler::ClientAdvert>>,
+    applied_plan: Arc<std::sync::Mutex<Option<crate::negotiator::display::DisplayPlan>>>,
+    pending_resize: PendingResize,
+    resync: crate::resync::ResyncSignal,
+    has_session_tracker: bool,
+    captured_primary:
+        Option<Arc<std::sync::Mutex<Option<crate::virtual_display::CapturedPrimary>>>>,
+    shielded_primary:
+        Option<Arc<std::sync::Mutex<Option<crate::virtual_display::ShieldedPrimary>>>>,
+    #[cfg(target_os = "macos")]
+    gfx: Option<crate::h264::Gfx>,
+}
+
+struct DisplaySyncOutput {
+    size: (u16, u16),
+    screen_size_pts: (f64, f64),
+    interim: bool,
+    vd_backing_px: Option<(u32, u32)>,
+}
+
+impl DisplaySyncBundle {
     /// Keep the virtual display's mode in sync with the session size,
-    /// returning the (possibly corrected) size to serve.
-    /// [`RdpServerDisplay::updates`] runs at connect AND after every
-    /// deactivation-reactivation — including the one a live client-driven
-    /// resize just triggered (which is the only thing that changes
-    /// `desktop_size` on the vd path, since auto-adopt is off there) — so
-    /// re-moding here means the fresh capture stream opens against a display
-    /// that is already the right size (a 1:1 native capture, no SCK scaling,
-    /// no letterbox). On failure the session must still come up, so fall
-    /// back to serving the display's actual current size. No-op without a
-    /// virtual display (mirror-primary).
-    fn sync_virtual_display(&mut self) -> (u16, u16) {
+    /// returning the (possibly corrected) size to serve along with post-sync
+    /// display metadata read under the same `VirtualDisplay` lock.
+    fn sync(self) -> DisplaySyncOutput {
         let (width, height) = self.desktop_size.get();
-        let Some(vd) = self.virtual_display.clone() else {
-            return (width, height);
-        };
-        let mut vd = vd.lock_or_recover();
+        let mut vd = self.virtual_display.lock_or_recover();
+        let size = self.sync_locked(&mut vd, width, height);
+        // Always release discarded hosts on every return path (including early returns).
+        vd.release_discarded();
+        DisplaySyncOutput {
+            size,
+            screen_size_pts: vd.size_pts(),
+            interim: vd.swap_pending(),
+            vd_backing_px: vd.known_mode().map(|(_, _, pw, ph)| (pw, ph)),
+        }
+    }
+
+    fn sync_locked(
+        &self,
+        vd: &mut crate::virtual_display::VirtualDisplay,
+        width: u16,
+        height: u16,
+    ) -> (u16, u16) {
         // The first sync of a connection may replace a hosted display (new id);
         // nothing has addressed it yet. Reactivations never may.
         let may_replace = self
             .client_advert
             .as_ref()
             .is_some_and(|advert| advert.take_new_connection());
+        // Drop any reactivation or debounced resize armed for a previous
+        // connection so it cannot fire spuriously on this one.
+        if may_replace {
+            #[cfg(target_os = "macos")]
+            if let Some(gfx) = self.gfx.as_ref() {
+                let _ = gfx.take_reactivate_request();
+            }
+            self.pending_resize.clear();
+        }
         // Multi-monitor (Phase 4a): the primary monitor uses this display; every
         // other monitor gets its own, placed like the client's layout.
         let monitor_plans = if crate::tunables::truthy("MACRDP_MULTIMON") {
@@ -730,7 +826,14 @@ impl CaptureDisplay {
                 Ok(extra_ids) => monitor_plans.as_ref().and_then(|plans| {
                     let rects: Vec<(i32, i32, u16, u16)> = plans
                         .iter()
-                        .map(|m| (m.left, m.top, saturate_u16(m.plan.capture_w), saturate_u16(m.plan.capture_h)))
+                        .map(|m| {
+                            (
+                                m.left,
+                                m.top,
+                                saturate_u16(m.plan.capture_w),
+                                saturate_u16(m.plan.capture_h),
+                            )
+                        })
                         .collect();
                     let ids: Vec<u32> = std::iter::once(vd.display_id()).chain(extra_ids).collect();
                     crate::multimon::Layout::from_rects(&rects, &ids)
@@ -748,13 +851,16 @@ impl CaptureDisplay {
         let primary_plan = monitor_plans
             .filter(|_| crate::multimon::current().is_some())
             .map(|plans| plans[0].plan.clone());
-        let plan = primary_plan.or_else(|| self.client_advert.as_ref().map(|advert| {
-            crate::negotiator::display::plan_display(crate::negotiator::display::ClientMonitor {
-                width_px: u32::from(width),
-                height_px: u32::from(height),
-                desktop_scale_pct: advert.scale_pct.load(Ordering::Relaxed),
+        let plan = primary_plan.or_else(|| {
+            self.client_advert.as_ref().map(|advert| {
+                crate::negotiator::display::plan_display(crate::negotiator::display::ClientMonitor {
+                    width_px: u32::from(width),
+                    height_px: u32::from(height),
+                    desktop_scale_pct: advert.scale_pct.load(Ordering::Relaxed),
+                })
             })
-        }));
+        });
+        let mut applied_plan = self.applied_plan.lock_or_recover();
         // A new connection checks the previous connection's record of what was
         // applied against the display itself: it may have been swapped,
         // discarded or left at another size since (2026-12-01: a stale record
@@ -766,31 +872,45 @@ impl CaptureDisplay {
             // outcome of the same plan, not a mismatch.
             if let Some(modes) = plan.as_ref().and_then(|p| vd.plan_modes(p)) {
                 if !modes.iter().any(|&m| vd.is_in_mode(m)) {
-                    self.applied_plan = None;
+                    *applied_plan = None;
                 }
             }
         }
         // A replacement display built in the background (see
         // `VirtualDisplay::begin_deferred_swap`): a new connection waits for it
-        // so the two cannot race; a reactivation adopts it once it is ready.
-        // One built for a mode this session no longer wants (the client
-        // reconnected at another size meanwhile) is discarded, not adopted.
+        // unless the live display already satisfies the new plan and the
+        // pending build does not; a reactivation adopts it once ready.
         let mut swapped = false;
         if vd.swap_pending() {
             let wanted = plan.as_ref().and_then(|p| vd.plan_modes(p));
-            match vd.complete_pending_swap(may_replace, wanted.as_ref().map(|m| &m[..])) {
+            let wanted_slice = wanted.as_ref().map(|m| &m[..]);
+            let live_satisfies = wanted
+                .as_ref()
+                .is_some_and(|modes| modes.iter().any(|&m| vd.is_in_mode(m)));
+            let block = should_block_for_swap(
+                may_replace,
+                live_satisfies,
+                vd.pending_swap_matches(wanted_slice),
+            );
+            match vd.complete_pending_swap(block, wanted_slice) {
                 Some(Ok(crate::virtual_display::SwapOutcome::Swapped)) => swapped = true,
                 Some(Ok(crate::virtual_display::SwapOutcome::Stale)) => {
-                    self.applied_plan = None;
+                    *applied_plan = None;
                 }
                 Some(Err(e)) => {
                     tracing::warn!(error = ?e, "background display host failed — staying on the current display");
-                    self.applied_plan = None;
+                    *applied_plan = None;
                 }
                 None => {}
             }
+            if may_replace && block {
+                #[cfg(target_os = "macos")]
+                if let Some(gfx) = self.gfx.as_ref() {
+                    let _ = gfx.take_reactivate_request();
+                }
+            }
             if swapped {
-                self.applied_plan = None;
+                *applied_plan = None;
                 // Audio is bound to the old display; have it rebuild its stream
                 // against the new one (video follows via this very rebuild).
                 self.resync.request();
@@ -812,18 +932,28 @@ impl CaptureDisplay {
         // ready. Only with H.264: the legacy path has no reactivation lever.
         // --detach-primary keeps its own record of the display id with no slot
         // here to re-point, so it stays on replace-first.
-        let can_defer = self.session_tracker.is_none()
-            || self.captured_primary.is_some()
-            || self.shielded_primary.is_some();
-        if let (true, Some(gfx)) = (can_defer, self.gfx.clone()) {
-            // The size is read when the replacement is ready, not now: by then
-            // the session may have been resized, and a reactivation at a stale
-            // size would resize it back.
-            let size = self.desktop_size.clone();
-            vd.set_swap_notifier(std::sync::Arc::new(move || {
-                let (w, h) = size.get();
-                gfx.request_display_swap(w, h);
-            }));
+        #[cfg(target_os = "macos")]
+        {
+            let can_defer = !self.has_session_tracker
+                || self.captured_primary.is_some()
+                || self.shielded_primary.is_some();
+            if let (true, Some(gfx)) = (can_defer, self.gfx.clone()) {
+                // The size is read when the replacement is ready, not now: by then
+                // the session may have been resized, and a reactivation at a stale
+                // size would resize it back.
+                let size = self.desktop_size.clone();
+                vd.set_swap_notifier(std::sync::Arc::new(move || {
+                    let (w, h) = size.get();
+                    gfx.request_display_swap(w, h);
+                }));
+            }
+        }
+        // If a swap is still pending after complete_pending_swap returned None
+        // (still building, timed out, or unblocked because live already matches),
+        // never call apply_plan_with against the pinned/current host; keep
+        // serving (width, height) on the interim display.
+        if vd.swap_pending() {
+            return (width, height);
         }
         let result = match plan.as_ref() {
             // The background host was built at the wanted mode (or its 1×
@@ -831,7 +961,7 @@ impl CaptureDisplay {
             // (re-anchor, window gather) still need to run on the new display.
             Some(_) if swapped => Ok(()),
             Some(p) => {
-                if self.applied_plan.as_ref() == Some(p) {
+                if applied_plan.as_ref() == Some(p) {
                     return (width, height);
                 }
                 vd.apply_plan_with(p, may_replace).map(|applied| {
@@ -856,12 +986,10 @@ impl CaptureDisplay {
         // While a replacement is still being built the session runs on the old
         // display; keep the plan unapplied so the swap re-applies it.
         if result.is_ok() && !vd.swap_pending() {
-            self.applied_plan = plan;
+            *applied_plan = plan;
         }
-        vd.release_discarded();
         match result {
             Ok(()) => {
-                self.screen_size_pts = vd.size_pts();
                 let vd_id = vd.display_id();
                 tracing::info!(
                     width,
@@ -893,7 +1021,7 @@ impl CaptureDisplay {
                 // visible display); skipped for plain --virtual-display, where a
                 // window off the vd may be intentionally on the physical panel.
                 #[cfg(target_os = "macos")]
-                if self.session_tracker.is_some() {
+                if self.has_session_tracker {
                     // --shield-primary in keep-physical-main mode deliberately
                     // does NOT make the vd the system main display (so the lock
                     // screen stays on the visible physical panel). Re-anchoring
@@ -998,19 +1126,20 @@ impl CaptureDisplay {
             }
             Err(e) => {
                 // Keep serving what the display currently shows: the last applied
-                // plan's client-pixel size, else the display's own size.
-                let (w, h) = match self.applied_plan.as_ref() {
-                    Some(p) => (saturate_u16(p.capture_w), saturate_u16(p.capture_h)),
-                    None => {
-                        let (cur_w, cur_h) = vd.size_pts();
-                        // f64 -> u16 `as` saturates, so this cannot wrap.
-                        (cur_w as u16, cur_h as u16)
-                    }
-                };
+                // plan's capture size, else the known backing pixel size rounded
+                // down to even, else the requested size. Never use size_pts().
+                let known_backing = vd.known_mode().map(|(_, _, pw, ph)| (pw, ph));
+                let (w, h) = fallback_size_on_sync_err(
+                    applied_plan.as_ref(),
+                    known_backing,
+                    (width, height),
+                );
                 tracing::warn!(
                     error = ?e,
                     requested_w = width,
                     requested_h = height,
+                    fallback_w = w,
+                    fallback_h = h,
                     "virtual display live resize failed — keeping the current \
                      display mode and serving its size"
                 );
@@ -1019,7 +1148,9 @@ impl CaptureDisplay {
             }
         }
     }
+}
 
+impl CaptureDisplay {
     /// The body of [`RdpServerDisplay::updates`], parameterized on the final
     /// session size so the virtual-display sync above decides it first.
     async fn build_updates(
@@ -1027,6 +1158,7 @@ impl CaptureDisplay {
         width: u16,
         height: u16,
         interim: bool,
+        known_backing_px: Option<(u32, u32)>,
     ) -> Result<Box<dyn RdpServerDisplayUpdates>> {
         #[cfg(target_os = "macos")]
         let inner: Box<dyn RdpServerDisplayUpdates + Send> = Box::new(
@@ -1036,6 +1168,7 @@ impl CaptureDisplay {
                 self.fps,
                 self.display_id.get(),
                 self.screen_size_pts,
+                known_backing_px,
                 self.cursor_scale,
                 self.warp_cursor_home,
                 self.gfx.clone(),
@@ -1053,8 +1186,10 @@ impl CaptureDisplay {
             .await?,
         );
         #[cfg(not(target_os = "macos"))]
-        let inner: Box<dyn RdpServerDisplayUpdates + Send> =
-            Box::new(stub::StubUpdates::new(width, height)?);
+        let inner: Box<dyn RdpServerDisplayUpdates + Send> = {
+            let _ = (interim, known_backing_px);
+            Box::new(stub::StubUpdates::new(width, height)?)
+        };
         Ok(match self.session_tracker.clone() {
             Some(tracker) => Box::new(CountedUpdates::new(inner, tracker)),
             None => inner,
@@ -1098,6 +1233,65 @@ fn capture_scaling_mode(
     let force_full_frame = !(native == configured || backing == configured);
     let letterbox = force_full_frame && auto_size && !stretch;
     (force_full_frame, letterbox)
+}
+
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn valid_u16_size((w, h): (u32, u32)) -> Option<(u16, u16)> {
+    let w = u16::try_from(w).ok()?;
+    let h = u16::try_from(h).ok()?;
+    (w > 0 && h > 0).then_some((w, h))
+}
+
+/// Resolve the display's backing pixel size: prefer WindowServer's live mode,
+/// then the helper-reported known mode (when `CGDisplayCopyDisplayMode` is
+/// NULL on a swapped/replaced display), finally logical points (`native`).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn resolve_backing_pixels(
+    cg_backing: Option<(u32, u32)>,
+    known_backing: Option<(u32, u32)>,
+    native: (u16, u16),
+) -> (u16, u16) {
+    cg_backing
+        .and_then(valid_u16_size)
+        .or_else(|| known_backing.and_then(valid_u16_size))
+        .unwrap_or(native)
+}
+
+/// Effective cursor scale multiplier. When serving a 1× display (`backing ==
+/// native`) upscaled to a larger session framebuffer (e.g. the 1× point-size
+/// fallback for a Retina plan), SkyLight returns a 1× cursor bitmap while SCK
+/// upscales the desktop — multiply by the capture scale factor so the cursor
+/// is not half-size. Clamped to `[0.1, 8.0]`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn effective_cursor_scale(
+    native: (u16, u16),
+    backing: (u16, u16),
+    session: (u16, u16),
+    user_multiplier: f64,
+) -> f64 {
+    let capture_scale = if backing == native && native.0 > 0 && native.1 > 0 {
+        let sx = f64::from(session.0) / f64::from(native.0);
+        let sy = f64::from(session.1) / f64::from(native.1);
+        sx.min(sy).max(1.0)
+    } else {
+        1.0
+    };
+    (user_multiplier * capture_scale).clamp(0.1, 8.0)
+}
+
+/// Pixel area of the coordinate space SCK reports `dirty_rects()` in.
+/// On a 1:1 capture (`!force_full_frame`) dirty rects match the output buffer;
+/// when SCK scales (`force_full_frame`), dirty rects arrive in source backing
+/// coordinates, so comparing against `pb` would miscount the dirty fraction by
+/// `scale²`.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+fn dirty_area_denominator(force_full_frame: bool, backing: (u16, u16), pb: (u16, u16)) -> u64 {
+    let (w, h) = if force_full_frame && backing.0 > 0 && backing.1 > 0 {
+        backing
+    } else {
+        pb
+    };
+    u64::from(w) * u64::from(h)
 }
 
 /// Split a rect into horizontal strips each ≤ [`MAX_BITMAP_UPDATE_PIXELS`].
@@ -1153,6 +1347,10 @@ mod macos {
         // every tick in that case; the upstream encoder's framebuffer diff
         // then keeps the actual bandwidth reasonable.
         force_full_frame: bool,
+        /// Source display backing pixel dimensions, used by `keyframe_on_change`
+        /// so dirty-rect area and total frame area stay in the same space when
+        /// SCK is scaling (`force_full_frame == true`).
+        source_backing: (u16, u16),
         cursor: CursorState,
         /// Last time the cursor shape was polled (`None` = never → poll
         /// immediately so the client gets its initial pointer). Each poll is a
@@ -1271,6 +1469,7 @@ mod macos {
             fps: u32,
             target_display_id: Option<u32>,
             screen_size_pts: (f64, f64),
+            known_backing_px: Option<(u32, u32)>,
             cursor_scale_multiplier: f64,
             warp_cursor_home: bool,
             gfx: Option<crate::h264::Gfx>,
@@ -1323,18 +1522,19 @@ mod macos {
             // framebuffer. Only a size matching neither (explicit
             // --width/--height that asks SCK to scale) forces full frames,
             // because then dirty-rects arrive in source coords and misalign.
-            let (backing_w, backing_h) = {
+            let cg_backing = {
                 use core_graphics::display::CGDisplay;
                 CGDisplay::new(display.display_id())
                     .display_mode()
                     .and_then(|m| {
                         Some((
-                            u16::try_from(m.pixel_width()).ok()?,
-                            u16::try_from(m.pixel_height()).ok()?,
+                            u32::try_from(m.pixel_width()).ok()?,
+                            u32::try_from(m.pixel_height()).ok()?,
                         ))
                     })
-                    .unwrap_or((native_w, native_h))
             };
+            let (backing_w, backing_h) =
+                resolve_backing_pixels(cg_backing, known_backing_px, (native_w, native_h));
             // See `capture_scaling_mode`: full frames when SCK scales (configured
             // size matches neither native points nor backing pixels), and
             // letterbox vs stretch on the auto-size path.
@@ -1413,7 +1613,20 @@ mod macos {
             // native pixels while upscaling the desktop image to their window,
             // which can make a native-size pointer look small. Clamped to a
             // sane band; the hotspot stays accurate at any value.
-            let cursor_scale = cursor_scale_multiplier.clamp(0.1, 8.0);
+            // Only on the virtual-display path (`known_backing_px` is set there):
+            // auto-scaling the pointer on the mirror path was tried and rejected
+            // (docs/known-quirks.md, HiDPI note), so that path keeps the plain
+            // user multiplier.
+            let cursor_scale = if known_backing_px.is_some() {
+                effective_cursor_scale(
+                    (native_w, native_h),
+                    (backing_w, backing_h),
+                    (width, height),
+                    cursor_scale_multiplier,
+                )
+            } else {
+                cursor_scale_multiplier.clamp(0.1, 8.0)
+            };
             tracing::debug!(
                 native_w,
                 native_h,
@@ -1443,6 +1656,7 @@ mod macos {
                 pending: std::collections::VecDeque::new(),
                 seeded: false,
                 force_full_frame,
+                source_backing: (backing_w, backing_h),
                 cursor,
                 last_cursor_poll: None,
                 gfx,
@@ -1801,9 +2015,13 @@ mod macos {
                     // The vImage conversion makes a steady stream cheap anyway.)
                     let kfc = self.keyframe_on_change;
                     let big_change = if kfc.enabled {
-                        let frame_px = u64::from(pb_width) * u64::from(pb_height);
-                        // Dirty-rect area as a "how much moved" fraction (rects may
-                        // be in source coords when scaling, but the ratio holds).
+                        // Match the coordinate space SCK reports `dirty_rects()` in
+                        // (source backing pixels when scaling, output buffer when 1:1).
+                        let frame_px = dirty_area_denominator(
+                            self.force_full_frame,
+                            self.source_backing,
+                            (pb_width, pb_height),
+                        );
                         let changed_px: u64 = sample
                             .dirty_rects()
                             .map(|rects| {
@@ -2098,6 +2316,129 @@ mod tests {
         pr.request(1024, 768);
         pr.request(1920, 1080);
         assert_eq!(pr.take_settled(Duration::ZERO), Some((1920, 1080)));
+    }
+
+    #[test]
+    fn pending_resize_clear_discards_stale_request() {
+        let pr = PendingResize::new();
+        pr.request(1920, 1080);
+        assert!(pr.has_pending());
+        pr.clear();
+        assert!(!pr.has_pending());
+        assert_eq!(pr.take_settled(Duration::ZERO), None);
+    }
+
+    #[test]
+    fn should_block_for_swap_skips_blocking_when_live_matches_and_pending_is_stale() {
+        assert!(!should_block_for_swap(false, false, true));
+        assert!(!should_block_for_swap(false, true, true));
+        assert!(should_block_for_swap(true, false, false));
+        assert!(should_block_for_swap(true, false, true));
+        assert!(should_block_for_swap(true, true, true));
+        assert!(!should_block_for_swap(true, true, false));
+    }
+
+    #[test]
+    fn fallback_size_on_sync_err_prefers_plan_then_even_backing_then_requested() {
+        let plan = crate::negotiator::display::plan_display(
+            crate::negotiator::display::ClientMonitor {
+                width_px: 3436,
+                height_px: 2670,
+                desktop_scale_pct: 200,
+            },
+        );
+        // Applied plan wins over backing pixels and requested size.
+        assert_eq!(
+            fallback_size_on_sync_err(Some(&plan), Some((1718, 1335)), (1194, 868)),
+            (3436, 2670)
+        );
+        // Without an applied plan, use known backing pixels rounded down to even.
+        assert_eq!(
+            fallback_size_on_sync_err(None, Some((1718, 1335)), (1194, 868)),
+            (1718, 1334)
+        );
+        assert_eq!(
+            fallback_size_on_sync_err(None, Some((3436, 2670)), (1194, 868)),
+            (3436, 2670)
+        );
+        // Nothing known -> keep requested size.
+        assert_eq!(
+            fallback_size_on_sync_err(None, None, (1194, 868)),
+            (1194, 868)
+        );
+    }
+
+    #[test]
+    fn resolve_backing_pixels_falls_back_to_known_mode_before_native() {
+        // CGDisplayCopyDisplayMode NULL on a swapped Retina display: use helper-reported backing.
+        let backing = resolve_backing_pixels(None, Some((3436, 2670)), (1718, 1335));
+        assert_eq!(backing, (3436, 2670));
+        // With backing resolved, 1:1 Retina capture is not misclassified as scaled.
+        assert_eq!(
+            capture_scaling_mode((1718, 1335), backing, (3436, 2670), true, false),
+            (false, false)
+        );
+        // Live CG mode takes priority when present.
+        assert_eq!(
+            resolve_backing_pixels(Some((3840, 2160)), Some((3436, 2670)), (1920, 1080)),
+            (3840, 2160)
+        );
+        // Neither known -> native points.
+        assert_eq!(
+            resolve_backing_pixels(None, None, (1718, 1335)),
+            (1718, 1335)
+        );
+    }
+
+    #[test]
+    fn effective_cursor_scale_upscales_on_one_x_fallback_only() {
+        // 1× point-size fallback for 200% client: scale cursor by 2.0 on top of user multiplier.
+        assert_eq!(
+            effective_cursor_scale((1718, 1335), (1718, 1335), (3436, 2670), 1.0),
+            2.0
+        );
+        assert_eq!(
+            effective_cursor_scale((1718, 1335), (1718, 1335), (3436, 2670), 1.5),
+            3.0
+        );
+        // 1× point-size fallback for 150% client.
+        assert_eq!(
+            effective_cursor_scale((2560, 1440), (2560, 1440), (3840, 2160), 1.0),
+            1.5
+        );
+        // True Retina 1:1: SkyLight already returns 2× cursor -> keep user multiplier.
+        assert_eq!(
+            effective_cursor_scale((1718, 1335), (3436, 2670), (3436, 2670), 1.0),
+            1.0
+        );
+        // Retina mirror at logical points: keep user multiplier.
+        assert_eq!(
+            effective_cursor_scale((1512, 982), (3024, 1964), (1512, 982), 1.0),
+            1.0
+        );
+        // 1× downscaled: never shrink below user multiplier.
+        assert_eq!(
+            effective_cursor_scale((1920, 1080), (1920, 1080), (1280, 720), 1.0),
+            1.0
+        );
+    }
+
+    #[test]
+    fn dirty_area_denominator_matches_sck_dirty_rect_space() {
+        // Scaling (1× fallback 1718×1335 upscaled to 3436×2670): dirty rects are in 1718×1335.
+        assert_eq!(
+            dirty_area_denominator(true, (1718, 1335), (3436, 2670)),
+            1718 * 1335
+        );
+        // 1:1 capture: dirty rects are in output buffer space.
+        assert_eq!(
+            dirty_area_denominator(false, (3436, 2670), (3436, 2670)),
+            3436 * 2670
+        );
+        assert_eq!(
+            dirty_area_denominator(false, (3024, 1964), (1512, 982)),
+            1512 * 982
+        );
     }
 
     #[test]
