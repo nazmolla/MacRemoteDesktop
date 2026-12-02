@@ -64,14 +64,31 @@ pub(crate) fn swap_still_wanted(built_for: (u32, u32, u32), wanted: Option<&[(u3
     wanted.is_none_or(|w| w.contains(&built_for))
 }
 
-/// The modes that satisfy `plan` on a hosted display: the target and its 1×
+/// The mode to settle for when `plan`'s target can't be reached. When the
+/// Retina twin was wanted, that is 1× at the plan's POINT size, upscaled on
+/// capture: the UI keeps its size and is only softer. 1× at the client's pixel
+/// size (the old fallback) halves the size of everything on a 200% client —
+/// the "everything is too small" reports. Without Retina it is the target.
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(crate) fn fallback_target(
+    plan: &crate::negotiator::display::DisplayPlan,
+    retina: bool,
+) -> (u32, u32, u32) {
+    if retina {
+        (plan.points_w, plan.points_h, 1)
+    } else {
+        hosted_target(plan, false)
+    }
+}
+
+/// The modes that satisfy `plan` on a hosted display: the target and its
 /// fallback (the same when the target is 1×).
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn acceptable_modes(
     plan: &crate::negotiator::display::DisplayPlan,
     retina: bool,
 ) -> [(u32, u32, u32); 2] {
-    [hosted_target(plan, retina), hosted_target(plan, false)]
+    [hosted_target(plan, retina), fallback_target(plan, retina)]
 }
 
 /// Whether a display's current mode, `(points_w, points_h, pixels_w,
@@ -288,22 +305,13 @@ mod macos {
         let started = std::time::Instant::now();
         let mut proc = HostProcess::spawn(crate::brand::NAME)?;
         let reply = proc.command(&format!("create {serial} {pixels_w} {pixels_h} {scale}"))?;
-        let took = started.elapsed();
         tracing::info!(
-            took_ms = took.as_millis() as u64,
+            took_ms = started.elapsed().as_millis() as u64,
             pixels_w,
             pixels_h,
             scale,
             "display host create finished"
         );
-        if super::host::created_under_stress(started, took) {
-            tracing::warn!(
-                took_ms = took.as_millis() as u64,
-                "display host was created right after a previous host was killed mid-removal; \
-                 it will be replaced if it cannot reach a mode"
-            );
-            proc.mark_suspect();
-        }
         Ok((proc, reply))
     }
 
@@ -341,6 +349,12 @@ mod macos {
         /// Background builds that were no longer wanted, removed off the
         /// session's path by [`Self::release_discarded`].
         discarded: Vec<HostProcess>,
+        /// The mode the helper last reported for the current display. Viga
+        /// can't always read a display it did not create (2026-12-02: right
+        /// after a swap, `CGDisplayCopyDisplayMode` returned nothing for the
+        /// new display, which forced a slow replace-first), so this is the
+        /// fallback when WindowServer won't answer.
+        last_mode: Option<HostMode>,
     }
 
     type SwapNotifierSlot =
@@ -412,6 +426,7 @@ mod macos {
                 swap_notifier: SwapNotifierSlot::default(),
                 deferred_fallback: None,
                 discarded: Vec::new(),
+                last_mode: None,
             })
         }
 
@@ -421,6 +436,7 @@ mod macos {
             // reuse the identity (the helper waits for the old one to leave).
             let serial = std::process::id().wrapping_mul(64).wrapping_add(63);
             let (proc, mode) = start_host(serial, width, height, 1)?;
+            let first_mode = mode;
             let mut vd = Self {
                 _handle: Backend::Host {
                     proc: Some(proc),
@@ -435,9 +451,22 @@ mod macos {
                 swap_notifier: SwapNotifierSlot::default(),
                 deferred_fallback: None,
                 discarded: Vec::new(),
+                last_mode: None,
             };
+            vd.last_mode = Some(first_mode);
             vd.refresh_bounds();
             Ok(vd)
+        }
+
+        /// The display's current mode, `(points_w, points_h, pixels_w,
+        /// pixels_h)`: as WindowServer reports it, else as the helper last
+        /// reported it for this display.
+        fn known_mode(&self) -> Option<(u32, u32, u32, u32)> {
+            private_api::current_mode(self.display_id).or_else(|| {
+                self.last_mode
+                    .filter(|m| m.display_id == self.display_id)
+                    .map(|m| (m.points_w, m.points_h, m.pixels_w, m.pixels_h))
+            })
         }
 
         /// Install the callback the background build calls when it finishes.
@@ -468,7 +497,7 @@ mod macos {
         /// Whether the display is already in `want` = `(pixels_w, pixels_h,
         /// scale)`, as WindowServer reports it.
         pub fn is_in_mode(&self, want: (u32, u32, u32)) -> bool {
-            private_api::current_mode(self.display_id).is_some_and(|cur| super::mode_matches(cur, want))
+            self.known_mode().is_some_and(|cur| super::mode_matches(cur, want))
         }
 
         /// Remove discarded background displays off the session's path.
@@ -505,8 +534,7 @@ mod macos {
             if proc.is_none() {
                 return refuse("no running display host");
             }
-            let Some((points_w, points_h, pixels_w, pixels_h)) = private_api::current_mode(self.display_id)
-            else {
+            let Some((points_w, points_h, pixels_w, pixels_h)) = self.known_mode() else {
                 return refuse("current mode of the display is unreadable");
             };
             // A different identity from the live display, so both can exist.
@@ -630,6 +658,7 @@ mod macos {
             let old = proc.replace(new_proc);
             *serial = pending.serial;
             let old_id = self.display_id;
+            self.last_mode = Some(mode);
             self.display_id = mode.display_id;
             self.id_cell.set(mode.display_id);
             self.refresh_bounds();
@@ -685,6 +714,7 @@ mod macos {
                 }
             };
             *proc = Some(new_proc);
+            self.last_mode = Some(mode);
             self.display_id = mode.display_id;
             self.id_cell.set(mode.display_id);
             self.refresh_bounds();
@@ -781,7 +811,7 @@ mod macos {
             retina: bool,
             may_replace: bool,
         ) -> Result<super::AppliedMode> {
-            let one_x = super::hosted_target(plan, false);
+            let one_x = super::fallback_target(plan, retina);
             let want = super::hosted_target(plan, retina);
             self.deferred_fallback = retina.then_some(one_x);
             let (mode, fell_back) = match self.host_mode(want, may_replace) {
@@ -791,7 +821,7 @@ mod macos {
                         error = %e,
                         points_w = plan.points_w,
                         points_h = plan.points_h,
-                        "Retina mode unavailable — falling back to 1× at client pixels"
+                        "Retina mode unavailable — falling back to 1× at the point size (upscaled on capture)"
                     );
                     let m = self
                         .host_mode(one_x, may_replace)
@@ -814,6 +844,7 @@ mod macos {
         fn host_mode(&mut self, want: (u32, u32, u32), may_replace: bool) -> Result<HostMode> {
             let (pw, ph, scale) = want;
             let display_id = self.display_id;
+            let known = self.known_mode();
             let Backend::Host { proc, .. } = &mut self._handle else {
                 return Err(anyhow!("not a hosted display"));
             };
@@ -821,7 +852,7 @@ mod macos {
             // from what WindowServer reports. Asking a pinned host would get
             // "needs-replace" and rebuild a display that is already right.
             if proc.as_ref().is_some_and(|p| !p.is_broken()) {
-                if let Some(cur) = private_api::current_mode(display_id) {
+                if let Some(cur) = known {
                     if super::mode_matches(cur, want) {
                         self.refresh_bounds();
                         return Ok(HostMode {
@@ -837,10 +868,9 @@ mod macos {
             // A healthy, unpinned host that answers "not published" has no
             // better mode to offer a fresh host either (measured: the same
             // size missed again on a replacement), so skip the replace and
-            // let the caller's 1x fallback re-mode this host in place. A host
-            // created while WindowServer was struggling (see
-            // `HostProcess::is_suspect`) is the exception: on 2026-12-01 such a
-            // host never published a Retina mode again, while a fresh one did.
+            // let the caller's 1x fallback re-mode this host in place
+            // (confirmed again 2026-12-02: a replacement missed 1718x1335@2x
+            // exactly like the host it replaced).
             let mut replace_allowed = may_replace;
             let mut defer_candidate = false;
             let attempt = match proc.as_mut().filter(|p| !p.is_broken()) {
@@ -854,18 +884,7 @@ mod macos {
                         }
                         Ok(HostReply::Err(e)) => {
                             if e.contains("not published") {
-                                if may_replace && p.is_suspect() && super::host::take_suspect_replace_slot() {
-                                    tracing::warn!(
-                                        pw,
-                                        ph,
-                                        scale,
-                                        "display host was created while WindowServer was struggling \
-                                         and cannot reach this mode — replacing it"
-                                    );
-                                    defer_candidate = true;
-                                } else {
-                                    replace_allowed = false;
-                                }
+                                replace_allowed = false;
                             }
                             Err(anyhow!("display host: {e}"))
                         }
@@ -882,6 +901,7 @@ mod macos {
                         self.display_id = m.display_id;
                         self.id_cell.set(m.display_id);
                     }
+                    self.last_mode = Some(m);
                     self.refresh_bounds();
                     Ok(m)
                 }
@@ -2768,7 +2788,7 @@ mod monitor_tests {
 
 #[cfg(test)]
 mod swap_tests {
-    use super::{acceptable_modes, hosted_target, mode_matches, swap_still_wanted};
+    use super::{acceptable_modes, fallback_target, hosted_target, mode_matches, swap_still_wanted};
     use crate::negotiator::display::{plan_display, ClientMonitor};
 
     fn plan(w: u32, h: u32, scale: u32) -> crate::negotiator::display::DisplayPlan {
@@ -2791,7 +2811,7 @@ mod swap_tests {
         // 2026-12-01 17:45: built for a 1194×868 connection, finished while a
         // 3436×2670 connection was waiting.
         let laptop = hosted_target(&plan(1194, 868, 200), true);
-        let laptop_1x = hosted_target(&plan(1194, 868, 200), false);
+        let laptop_1x = fallback_target(&plan(1194, 868, 200), true);
         let big = acceptable_modes(&plan(3436, 2670, 200), true);
         assert!(!swap_still_wanted(laptop, Some(&big)));
         assert!(!swap_still_wanted(laptop_1x, Some(&big)));
@@ -2802,7 +2822,20 @@ mod swap_tests {
     fn a_build_that_settled_for_1x_still_serves_its_plan() {
         let p = plan(3436, 2670, 200);
         let modes = acceptable_modes(&p, true);
-        assert!(swap_still_wanted(hosted_target(&p, false), Some(&modes)));
+        assert!(swap_still_wanted(fallback_target(&p, true), Some(&modes)));
+    }
+
+    #[test]
+    fn the_retina_fallback_keeps_the_ui_size() {
+        // 2026-12-02: 3436×2670 at 200% fell back to 1× at 3436×2670 and
+        // everything was half size. The fallback is 1× at the point size.
+        let p = plan(3436, 2670, 200);
+        assert_eq!(fallback_target(&p, true), (1718, 1335, 1));
+        // A 1× display at client pixels no longer counts as serving the plan,
+        // so a reconnect re-plans away from it.
+        assert!(!acceptable_modes(&p, true).contains(&(3436, 2670, 1)));
+        // Without Retina the plan is 1× at client pixels, as configured.
+        assert_eq!(fallback_target(&p, false), (3436, 2670, 1));
     }
 
     #[test]
