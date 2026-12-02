@@ -74,37 +74,20 @@ static BOOL currentIs(CGDirectDisplayID did, unsigned ptw, unsigned pw, unsigned
 }
 
 // The process that creates a display can be left with an empty mode cache for it
-// (CGDisplayCopyDisplayMode returns NULL while other processes see the mode). When
-// WindowServer does return a mode, verify backing pixels directly; otherwise fall back
-// to bounds/pixels, which report points on Retina, so only accept that fallback when
-// the only registered mode is 1x (gLastHiDPI == 0).
-static BOOL readableOneXIs(CGDirectDisplayID did, unsigned pw, unsigned ph, unsigned cur[4]) {
-  CGDisplayModeRef m = CGDisplayCopyDisplayMode(did);
-  if (!m) return NO;
-  cur[0] = (unsigned)CGDisplayModeGetWidth(m);
-  cur[1] = (unsigned)CGDisplayModeGetHeight(m);
-  cur[2] = (unsigned)CGDisplayModeGetPixelWidth(m);
-  cur[3] = (unsigned)CGDisplayModeGetPixelHeight(m);
-  CGDisplayModeRelease(m);
-  return cur[0] == pw && cur[1] == ph && cur[2] == pw && cur[3] == ph;
-}
-
+// (CGDisplayCopyDisplayMode returns NULL while other processes see the mode), so the 1×
+// check uses values WindowServer answers directly. At 1× points equal pixels. Do NOT read
+// the display's mode here: on the Mac mini, reading it while the display is still at 1×
+// left this process unable to find the Retina mode later (it answered "not published"
+// when Retina was not WindowServer's default and had to be selected from the mode list).
+// Bounds report points on a Retina mode, so a match only counts when the last mode
+// registered was not HiDPI.
 static BOOL oneXIs(CGDirectDisplayID did, unsigned pw, unsigned ph, unsigned cur[4]) {
-  CGDisplayModeRef m = CGDisplayCopyDisplayMode(did);
-  if (m) {
-    cur[0] = (unsigned)CGDisplayModeGetWidth(m);
-    cur[1] = (unsigned)CGDisplayModeGetHeight(m);
-    cur[2] = (unsigned)CGDisplayModeGetPixelWidth(m);
-    cur[3] = (unsigned)CGDisplayModeGetPixelHeight(m);
-    CGDisplayModeRelease(m);
-    return cur[0] == pw && cur[1] == ph && cur[2] == pw && cur[3] == ph;
-  }
   CGRect b = CGDisplayBounds(did);
   cur[0] = (unsigned)b.size.width;
   cur[1] = (unsigned)b.size.height;
   cur[2] = (unsigned)CGDisplayPixelsWide(did);
   cur[3] = (unsigned)CGDisplayPixelsHigh(did);
-  if (gLastHiDPI != 0) return NO;
+  if (gLastHiDPI == 1) return NO;
   return cur[0] == pw && cur[1] == ph && cur[2] == pw && cur[3] == ph;
 }
 
@@ -165,21 +148,18 @@ static NSString *commit(unsigned pw, unsigned ph, unsigned scale) {
   // A pinned host can't change mode, but asking for the mode it is already in is
   // not a change: answer it, or a same-size reconnect would rebuild the display.
   if (gPinned) {
-    if (scale == 1 ? readableOneXIs(did, pw, ph, cur) : currentIs(did, ptw, pw, cur))
-      return okReply(did, cur);
+    // Pinned means a Retina mode was selected explicitly, so a 1x request is a change.
+    if (scale == 2 && currentIs(did, ptw, pw, cur)) return okReply(did, cur);
     return @"err needs-replace";
   }
 
   if (scale == 1) {
     if (oneXIs(did, pw, ph, cur)) return okReply(did, cur);
     if (gLastHiDPI == 1) {
-      // Possibly Retina. When this process can't read its own mode, a 1x registration at
-      // the same point size cannot be verified from CGDisplayBounds/Pixels: let a fresh
-      // host handle it.
+      // Possibly Retina. A 1x registration at the current point size can't be verified
+      // from CGDisplayBounds/Pixels (they report points): let a fresh host handle it.
       CGRect before = CGDisplayBounds(did);
-      CGDisplayModeRef readable = CGDisplayCopyDisplayMode(did);
-      if (readable) CGDisplayModeRelease(readable);
-      if (!readable && (unsigned)before.size.width == pw && (unsigned)before.size.height == ph)
+      if ((unsigned)before.size.width == pw && (unsigned)before.size.height == ph)
         return @"err needs-replace";
     }
     // If the switch fails the display may still be at Retina: keep treating it as
