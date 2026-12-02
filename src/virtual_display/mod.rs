@@ -346,37 +346,26 @@ mod macos {
     use super::host::HostProcess;
     use super::host_proto::{HostMode, HostReply};
 
-    /// Display ids owned by helpers that have been dropped (or handed to a
-    /// drop thread) and may still be tearing down asynchronously in
-    /// WindowServer. `start_host_keep` waits for these to leave
-    /// `CGGetOnlineDisplayList` before spawning a new helper so destroy and
-    /// create never overlap. The display currently serving the session is
-    /// never registered here.
-    static RETIRING: std::sync::Mutex<Vec<(u32, std::time::Instant)>> =
-        std::sync::Mutex::new(Vec::new());
-
-    fn register_retiring(display_id: u32) {
-        if display_id != 0 {
-            RETIRING
-                .lock_or_recover()
-                .push((display_id, std::time::Instant::now()));
-        }
-    }
-
     fn wait_for_retiring_displays() {
         const POLL: Duration = Duration::from_millis(50);
         const CAP: Duration = Duration::from_secs(10);
         const MAX_AGE: Duration = Duration::from_secs(30);
 
-        if RETIRING.lock_or_recover().is_empty() {
+        if super::host::with_retiring(|r| r.is_empty()) {
             return;
         }
         let started = std::time::Instant::now();
         let deadline = started + CAP;
         let mut waited = false;
         loop {
+            // Serials of the helper ("macr") displays still online.
             let online = match online_displays() {
-                Ok(list) => list,
+                Ok(list) => list
+                    .into_iter()
+                    .map(CGDisplay::new)
+                    .filter(|d| d.vendor_number() == 0x6D61_6372)
+                    .map(|d| d.serial_number())
+                    .collect::<Vec<u32>>(),
                 Err(e) => {
                     tracing::warn!(
                         error = e,
@@ -385,10 +374,9 @@ mod macos {
                     return;
                 }
             };
-            let still_online = {
-                let mut retiring = RETIRING.lock_or_recover();
-                super::prune_retiring(&mut retiring, &online, std::time::Instant::now(), MAX_AGE)
-            };
+            let still_online = super::host::with_retiring(|retiring| {
+                super::prune_retiring(retiring, &online, std::time::Instant::now(), MAX_AGE)
+            });
             if still_online.is_empty() {
                 if waited {
                     tracing::info!(
@@ -441,6 +429,7 @@ mod macos {
         private_api::wait_for_change_slot();
         let started = std::time::Instant::now();
         let mut proc = HostProcess::spawn(crate::brand::NAME)?;
+        proc.set_serial(serial);
         let reply = proc.command(&format!("create {serial} {pixels_w} {pixels_h} {scale}"))?;
         tracing::info!(
             took_ms = started.elapsed().as_millis() as u64,
@@ -485,7 +474,7 @@ mod macos {
         deferred_fallback: Option<(u32, u32, u32)>,
         /// Background builds that were no longer wanted, removed off the
         /// session's path by [`Self::release_discarded`].
-        discarded: Vec<(HostProcess, u32)>,
+        discarded: Vec<HostProcess>,
         /// The mode the helper last reported for the current display. Viga
         /// can't always read a display it did not create (2026-12-02: right
         /// after a swap, `CGDisplayCopyDisplayMode` returned nothing for the
@@ -498,7 +487,10 @@ mod macos {
         std::sync::Arc<std::sync::Mutex<Option<std::sync::Arc<dyn Fn() + Send + Sync>>>>;
 
     struct PendingSwap {
-        rx: std::sync::mpsc::Receiver<Result<(HostProcess, HostMode)>>,
+        rx: std::sync::mpsc::Receiver<Result<(HostProcess, HostMode, u32)>>,
+        /// A build received while the session that waited for it had been
+        /// superseded; kept for the live connection's sync to judge.
+        ready: Option<Result<(HostProcess, HostMode, u32)>>,
         serial: u32,
         /// The mode it is being built for, `(pixels_w, pixels_h, scale)`.
         want: (u32, u32, u32),
@@ -628,6 +620,15 @@ mod macos {
                 .is_some_and(|p| super::swap_still_wanted(p.want, wanted))
         }
 
+        /// A newer connection wants the in-flight build after all: undo an
+        /// earlier `discard_pending_swap_on_finish`.
+        pub fn keep_pending_swap(&mut self) {
+            if let Some(p) = self.pending_swap.as_ref() {
+                p.discard_on_finish
+                    .store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+
         /// Mark the in-flight background build to be dropped on its own thread
         /// once it finishes, without notifying the live session.
         pub fn discard_pending_swap_on_finish(&mut self) {
@@ -656,8 +657,8 @@ mod macos {
 
         /// Remove discarded background displays off the session's path.
         pub fn release_discarded(&mut self) {
-            for (proc, display_id) in self.discarded.drain(..) {
-                register_retiring(display_id);
+            for proc in self.discarded.drain(..) {
+                proc.mark_retiring();
                 std::thread::spawn(move || drop(proc));
             }
         }
@@ -704,24 +705,38 @@ mod macos {
             let thread_discard = discard_on_finish.clone();
             std::thread::spawn(move || {
                 let started = std::time::Instant::now();
-                let built = (|| -> Result<(HostProcess, HostMode)> {
+                let built = (|| -> Result<(HostProcess, HostMode, u32)> {
                     let (mut proc, reply) = start_host_keep(new_serial, want.0, want.1, want.2)?;
-                    match reply {
-                        HostReply::Ok(m) => Ok((proc, m)),
-                        other => {
-                            let Some((fw, fh, fs)) = fallback else {
-                                return Err(anyhow!("background display host: {other:?}"));
-                            };
-                            tracing::warn!(
-                                reply = ?other,
-                                "Retina mode unavailable on the background host — settling for 1×"
-                            );
-                            private_api::wait_for_change_slot();
-                            match proc.command(&format!("mode {fw} {fh} {fs}"))? {
-                                HostReply::Ok(m) => Ok((proc, m)),
-                                other => Err(anyhow!("background 1× fallback: {other:?}")),
-                            }
-                        }
+                    let other = match reply {
+                        HostReply::Ok(m) => return Ok((proc, m, new_serial)),
+                        other => other,
+                    };
+                    let Some((fw, fh, fs)) = fallback else {
+                        return Err(anyhow!("background display host: {other:?}"));
+                    };
+                    tracing::warn!(
+                        reply = ?other,
+                        "Retina mode unavailable on the background host — settling for 1×"
+                    );
+                    private_api::wait_for_change_slot();
+                    match proc.command(&format!("mode {fw} {fh} {fs}"))? {
+                        HostReply::Ok(m) => return Ok((proc, m, new_serial)),
+                        // The helper can't prove a 1x mode at the point size it
+                        // may still show at 2x (its own mode is unreadable). A
+                        // fresh helper created at 1x can.
+                        HostReply::NeedsReplace => {}
+                        other => return Err(anyhow!("background 1× fallback: {other:?}")),
+                    }
+                    drop(proc);
+                    let fresh_serial = super::next_display_serial();
+                    tracing::info!(
+                        fw,
+                        fh,
+                        "1× fallback needs a fresh display host — starting one"
+                    );
+                    match start_host_keep(fresh_serial, fw, fh, fs)? {
+                        (fresh, HostReply::Ok(m)) => Ok((fresh, m, fresh_serial)),
+                        (_, other) => Err(anyhow!("background fresh 1× host: {other:?}")),
                     }
                 })();
                 tracing::info!(
@@ -731,16 +746,13 @@ mod macos {
                     "background display host finished"
                 );
                 if thread_discard.load(std::sync::atomic::Ordering::SeqCst) {
-                    if let Ok((proc, mode)) = built {
-                        register_retiring(mode.display_id);
-                        drop(proc);
-                    }
+                    drop(built);
                     let _ = tx.send(Err(anyhow!(super::DISCARDED_SWAP_ERR)));
                     return;
                 }
-                if let Err(std::sync::mpsc::SendError(Ok((proc, mode)))) = tx.send(built) {
-                    register_retiring(mode.display_id);
-                    drop(proc);
+                if tx.send(built).is_err() {
+                    // Nobody is listening any more; the helper was dropped
+                    // with the unsent value (its Drop registers it retiring).
                     return;
                 }
                 // A new connection waiting on this build swaps it itself; a
@@ -754,6 +766,7 @@ mod macos {
             });
             self.pending_swap = Some(PendingSwap {
                 rx,
+                ready: None,
                 serial: new_serial,
                 want,
                 claimed,
@@ -790,6 +803,7 @@ mod macos {
             &mut self,
             block: bool,
             wanted: Option<&[(u32, u32, u32)]>,
+            superseded: &dyn Fn() -> bool,
         ) -> Option<Result<super::SwapOutcome>> {
             // Bound how long a connecting session blocks waiting for an
             // in-flight background build (holding the VirtualDisplay lock). On
@@ -798,13 +812,13 @@ mod macos {
             // background thread finishes and notifies it.
             const SWAP_WAIT_TIMEOUT: Duration = Duration::from_secs(15);
 
-            let pending = self.pending_swap.take()?;
-            if block {
+            let mut pending = self.pending_swap.take()?;
+            let built = if let Some(ready) = pending.ready.take() {
+                ready
+            } else if block {
                 pending
                     .claimed
                     .store(true, std::sync::atomic::Ordering::SeqCst);
-            }
-            let built = if block {
                 match pending.rx.recv_timeout(SWAP_WAIT_TIMEOUT) {
                     Ok(b) => b,
                     Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
@@ -845,7 +859,15 @@ mod macos {
                     }
                 }
             };
-            let (new_proc, mode) = match built {
+            // The session that waited may have been replaced while it waited:
+            // its `wanted` is stale. Keep the result for the live connection's
+            // sync to judge instead of swapping or discarding on its behalf.
+            if superseded() {
+                pending.ready = Some(built);
+                self.pending_swap = Some(pending);
+                return None;
+            }
+            let (new_proc, mode, built_serial) = match built {
                 Ok(v) => v,
                 Err(e) if super::is_discarded_swap_error(&e) => {
                     tracing::info!(
@@ -869,15 +891,17 @@ mod macos {
                     wanted = ?wanted,
                     "discarding a background display built for a previous session size"
                 );
-                self.discarded.push((new_proc, mode.display_id));
+                // Registered now, not when release_discarded runs: a build
+                // started before then must already wait for this display.
+                new_proc.mark_retiring();
+                self.discarded.push(new_proc);
                 return Some(Ok(super::SwapOutcome::Stale));
             }
             let Backend::Host { proc, serial } = &mut self._handle else {
-                register_retiring(mode.display_id);
                 return Some(Err(anyhow!("only a hosted display can be swapped")));
             };
             let old = proc.replace(new_proc);
-            *serial = pending.serial;
+            *serial = built_serial;
             let new_serial = *serial;
             let old_id = self.display_id;
             self.last_mode = Some(mode);
@@ -887,7 +911,7 @@ mod macos {
             // The old display is no longer addressed by anything; its slow
             // removal happens off the session's path.
             if let Some(old) = old {
-                register_retiring(old_id);
+                old.mark_retiring();
                 std::thread::spawn(move || drop(old));
             }
             tracing::info!(
@@ -918,10 +942,7 @@ mod macos {
             // The old helper removes its display (under the machine-wide lock)
             // before the new one is created.
             let teardown = std::time::Instant::now();
-            if let Some(old) = proc.take() {
-                register_retiring(old_id);
-                drop(old);
-            }
+            drop(proc.take());
             tracing::info!(
                 took_ms = teardown.elapsed().as_millis() as u64,
                 "previous display host removed"
@@ -1145,13 +1166,19 @@ mod macos {
                     self.refresh_bounds();
                     Ok(m)
                 }
-                Err(_) if replace_allowed && defer_candidate && self.has_swap_notifier() => {
+                // A deferred swap never touches the display the session is on
+                // until a reactivation adopts the replacement, so it is safe on a
+                // reactivation too (e.g. after a timed-out wait or a discarded
+                // build left a pinned display at the wrong size). Replace-first
+                // still needs a fresh connection.
+                Err(e) if defer_candidate && self.has_swap_notifier() => {
                     match self.begin_deferred_swap(want) {
                         Some(m) => Ok(m),
-                        None => {
+                        None if replace_allowed => {
                             tracing::info!("deferred swap not possible — replacing the display host");
                             self.replace_host(pw, ph, scale)
                         }
+                        None => Err(e),
                     }
                 }
                 Err(e) if replace_allowed => {
@@ -1174,10 +1201,7 @@ mod macos {
         /// empty slice removes them. Hosted displays only. Returns the new ids.
         pub fn set_extra_monitors(&mut self, monitors: &[(i32, i32, u32, u32)]) -> Result<Vec<u32>> {
             // Each old helper removes its display under the machine-wide lock.
-            for (proc, id) in self.extras.drain(..) {
-                register_retiring(id);
-                drop(proc);
-            }
+            self.extras.clear();
             if monitors.is_empty() {
                 return Ok(Vec::new());
             }
@@ -1325,22 +1349,6 @@ mod macos {
                 .map_err(|e| anyhow!("CGCompleteDisplayConfiguration (re-anchor): CGError {e}"))?;
             self.origin_pts = (0.0, 0.0);
             Ok(true)
-        }
-    }
-
-    impl Drop for VirtualDisplay {
-        fn drop(&mut self) {
-            if let Backend::Host { proc, .. } = &self._handle {
-                if proc.is_some() {
-                    register_retiring(self.display_id);
-                }
-            }
-            for &(_, id) in &self.extras {
-                register_retiring(id);
-            }
-            for &(_, id) in &self.discarded {
-                register_retiring(id);
-            }
         }
     }
 
@@ -2802,10 +2810,12 @@ mod stub {
             false
         }
         pub fn discard_pending_swap_on_finish(&mut self) {}
+        pub fn keep_pending_swap(&mut self) {}
         pub fn complete_pending_swap(
             &mut self,
             _block: bool,
             _wanted: Option<&[(u32, u32, u32)]>,
+            _superseded: &dyn Fn() -> bool,
         ) -> Option<Result<super::SwapOutcome>> {
             None
         }

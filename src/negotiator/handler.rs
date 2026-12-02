@@ -3,7 +3,18 @@
 //! per-connection input choices. Forwards every call to the wrapped handler.
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, AtomicU8, Ordering};
+
+/// Take the pending connection turn in `slot` (0 = none) if it belongs to
+/// `mine`, or any pending turn when `mine` is `None`.
+fn take_pending(slot: &AtomicU64, mine: Option<u64>) -> bool {
+    match mine {
+        Some(seq) => slot
+            .compare_exchange(seq, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok(),
+        None => slot.swap(0, Ordering::AcqRel) != 0,
+    }
+}
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -18,9 +29,12 @@ pub struct ClientAdvert {
     pub scale_pct: AtomicU32,
     /// 0 = unknown/Other, 1 = Windows, 2 = Apple.
     platform: AtomicU8,
-    /// Set once per connection (never on a reactivation); taken by the first
-    /// display sync, the only point where the display may still be replaced.
-    new_connection: AtomicBool,
+    /// Sequence number of the connection whose first display sync has not run
+    /// yet (0 = none). Set once per connection (never on a reactivation) and
+    /// taken by that connection's first sync, the only point where the display
+    /// may still be replaced. Keyed by sequence so a sync left running for an
+    /// evicted connection can never take a newer connection's turn.
+    new_connection: AtomicU64,
     /// Bumped at every connection's handshake (before its display sync starts),
     /// so a display sync still running for an evicted connection can tell it
     /// has been superseded even before the new connection's sync is spawned.
@@ -43,9 +57,11 @@ impl ClientAdvert {
         self.connection_seq.load(Ordering::Acquire)
     }
 
-    /// True once per connection, for the first caller.
-    pub fn take_new_connection(&self) -> bool {
-        self.new_connection.swap(false, Ordering::AcqRel)
+    /// True once per connection, for that connection's first sync. `mine` is
+    /// the `connection_seq` the caller started with; `None` (no negotiator
+    /// sequence known) takes whichever connection is pending.
+    pub fn take_new_connection(&self, mine: Option<u64>) -> bool {
+        take_pending(&self.new_connection, mine)
     }
 
     #[allow(
@@ -172,8 +188,8 @@ impl ConnectionHandler for NegotiationHandler {
         self.advert
             .scale_pct
             .store(info.desktop_scale_factor.unwrap_or(0), Ordering::Relaxed);
-        self.advert.connection_seq.fetch_add(1, Ordering::AcqRel);
-        self.advert.new_connection.store(true, Ordering::Release);
+        let seq = self.advert.connection_seq.fetch_add(1, Ordering::AcqRel) + 1;
+        self.advert.new_connection.store(seq, Ordering::Release);
         let plans = crate::negotiator::display::plan_monitors(
             &info.monitors,
             info.desktop_scale_factor.unwrap_or(0),
@@ -199,6 +215,17 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicU8, Ordering};
     use std::sync::Arc;
+
+    #[test]
+    fn an_evicted_sync_cannot_take_a_newer_connections_turn() {
+        let slot = AtomicU64::new(0);
+        slot.store(7, Ordering::Release); // connection 7 handshook
+        assert!(!take_pending(&slot, Some(6)), "connection 6's sync must not take 7's turn");
+        assert!(take_pending(&slot, Some(7)));
+        assert!(!take_pending(&slot, Some(7)), "only once");
+        slot.store(9, Ordering::Release);
+        assert!(take_pending(&slot, None), "no sequence known: take any pending turn");
+    }
 
     const PEER: SocketAddr =
         SocketAddr::new(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST), 3389);

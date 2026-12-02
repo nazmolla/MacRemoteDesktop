@@ -19,6 +19,29 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(45);
 /// How long `Drop` waits for the helper to remove its display before killing it.
 const QUIT_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Serials of helper displays that are being (or have just been) removed. A
+/// pinned helper exits at once and WindowServer removes its display after the
+/// process is gone, so the next create must wait for these to leave the online
+/// display list (`VirtualDisplay`'s `wait_for_retiring_displays`). Keyed by
+/// serial, not display id: a helper whose create failed never reported an id.
+static RETIRING: std::sync::Mutex<Vec<(u32, Instant)>> = std::sync::Mutex::new(Vec::new());
+
+/// Record that the display with `serial` is going away.
+pub(super) fn register_retiring(serial: u32) {
+    if serial != 0 {
+        RETIRING
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push((serial, Instant::now()));
+    }
+}
+
+/// Run `f` on the retiring list under its lock (leaf lock: never held across
+/// anything else).
+pub(super) fn with_retiring<R>(f: impl FnOnce(&mut Vec<(u32, Instant)>) -> R) -> R {
+    f(&mut RETIRING.lock().unwrap_or_else(std::sync::PoisonError::into_inner))
+}
+
 pub(super) struct HostProcess {
     child: Child,
     stdin: ChildStdin,
@@ -26,6 +49,8 @@ pub(super) struct HostProcess {
     /// A command timed out or the helper died: a late reply would be read as the
     /// answer to the next command, so this host is never used again.
     broken: bool,
+    /// Serial of the display this helper creates (0 until `set_serial`).
+    serial: u32,
 }
 
 impl HostProcess {
@@ -67,11 +92,23 @@ impl HostProcess {
             stdin,
             replies,
             broken: false,
+            serial: 0,
         })
     }
 
     pub(super) fn is_broken(&self) -> bool {
         self.broken
+    }
+
+    pub(super) fn set_serial(&mut self, serial: u32) {
+        self.serial = serial;
+    }
+
+    /// Register this helper's display as retiring. Called by `Drop`; call it
+    /// yourself before handing the helper to a thread that will drop it later,
+    /// so a create started in between already waits for it.
+    pub(super) fn mark_retiring(&self) {
+        register_retiring(self.serial);
     }
 
     pub(super) fn command(&mut self, line: &str) -> Result<HostReply> {
@@ -103,6 +140,7 @@ impl HostProcess {
 
 impl Drop for HostProcess {
     fn drop(&mut self) {
+        register_retiring(self.serial);
         let _ = writeln!(self.stdin, "quit").and_then(|()| self.stdin.flush());
         let deadline = Instant::now() + QUIT_TIMEOUT;
         loop {

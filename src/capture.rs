@@ -842,7 +842,7 @@ impl DisplaySyncBundle {
         let may_replace = self
             .client_advert
             .as_ref()
-            .is_some_and(|advert| advert.take_new_connection());
+            .is_some_and(|advert| advert.take_new_connection(self.my_conn_seq));
         // Drop any reactivation or debounced resize armed for a previous
         // connection so it cannot fire spuriously on this one.
         if may_replace {
@@ -954,8 +954,16 @@ impl DisplaySyncBundle {
                     return (width, height);
                 }
                 vd.discard_pending_swap_on_finish();
+            } else if pending_matches {
+                // An earlier connection marked this build unwanted, but this one
+                // wants it (A -> B -> A flap): keep it.
+                vd.keep_pending_swap();
             }
-            let outcome = vd.complete_pending_swap(block, wanted_slice);
+            let outcome =
+                vd.complete_pending_swap(block, wanted_slice, &|| self.is_superseded());
+            // Hand any stale build to its drop thread before anything below can
+            // start the next build (it registers as retiring right away too).
+            vd.release_discarded();
             let consumed = outcome.is_some();
             match outcome {
                 Some(Ok(crate::virtual_display::SwapOutcome::Swapped)) => swapped = true,
